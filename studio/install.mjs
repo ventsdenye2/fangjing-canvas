@@ -15,7 +15,7 @@ function run(cmd,args,cwd=root){
 }
 if(!args.includes('--register-only')){
  if(!npm)throw Error('Start through npm run setup -- --host=workbuddy (or chatgpt)');
- for(const folder of ['.','studio/geometry','director-desk','web'])run(process.execPath,[npm,'ci','--no-audit','--no-fund'],resolve(root,folder));
+ for(const folder of ['.','studio/geometry','director-desk','web'])run(process.execPath,[npm,'ci','--include=optional',...(folder==='web'?['--legacy-peer-deps']:[]),'--no-audit','--no-fund'],resolve(root,folder));
  for(const folder of ['director-desk','web'])run(process.execPath,[npm,'run','build'],resolve(root,folder));
 }
 const home=process.env.FANGJING_INSTALL_HOME||join(homedir(),'.fangjing-canvas');
