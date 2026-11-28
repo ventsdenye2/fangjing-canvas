@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { fjAction, fjRequest, watchFangjing, type Board, type FjState } from "@/services/api/fangjing";
+import { fjAction, fjRequest, importFangjingFiles, watchFangjing, type Board, type FjState } from "@/services/api/fangjing";
+import { getMediaBlob } from "@/services/file-storage";
+import { getImageBlob } from "@/services/image-storage";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import CanvasProjectPage from "./project";
 
@@ -51,13 +53,50 @@ export function FangjingCanvasProject() {
     return <CanvasProjectPage />;
 }
 
+const resourceUrls = new Map<string, string>();
+
+function resourceUrl(key?: string, current = "") {
+    if (key && current.startsWith("/api/resources/")) resourceUrls.set(key, current);
+    return current.startsWith("blob:") || !current ? (key && resourceUrls.get(key)) || "" : current;
+}
+
+function pendingMedia(project: CanvasProject) {
+    const pending = new Map<string, { name: string; mime?: string }>();
+    function add(key: string | undefined, content: string | undefined, name: string, mime?: string) {
+        if (key && !resourceUrl(key, content)) pending.set(key, { name, mime });
+    }
+    for (const node of project.nodes) {
+        const data = node.metadata;
+        if (!data) continue;
+        add(data.storageKey, data.content, node.title, data.mimeType);
+        add(data.model3dPreviewKey, data.model3dPreview, `${node.title}-preview`, "image/png");
+        for (const [index, image] of (data.images || []).entries()) add(image.storageKey, image.content, `${node.title}-${index + 1}`, image.mimeType);
+    }
+    return pending;
+}
+
+async function persistMedia(pending: ReturnType<typeof pendingMedia>) {
+    const files: { key: string; file: File }[] = [];
+    for (const [key, { name, mime }] of pending) {
+        const blob = await (key.startsWith("image:") ? getImageBlob(key) : getMediaBlob(key));
+        if (!blob) continue;
+        const type = mime || blob.type;
+        const extension = ({ "model/gltf-binary": "glb", "model/gltf+json": "gltf", "application/x-fbx": "fbx", "audio/mpeg": "mp3" } as Record<string, string>)[type] || type.split("/")[1]?.replace("jpeg", "jpg") || "bin";
+        const safe = name.replace(/[\\/:*?"<>|]/g, "_") || "asset";
+        files.push({ key, file: new File([blob], safe.toLowerCase().endsWith(`.${extension}`) ? safe : `${safe}.${extension}`, { type }) });
+    }
+    if (!files.length) return;
+    const { result } = await importFangjingFiles(files.map(({ file }) => file));
+    result.assetIds.forEach((id, index) => resourceUrls.set(files[index].key, `/api/resources/${id}`));
+}
+
 function graph(project: CanvasProject) {
     const nodes = project.nodes.map((node) => {
         if (!node.metadata) return node;
         const metadata = { ...node.metadata };
-        if (!metadata.content || metadata.content.startsWith("blob:")) delete metadata.content;
-        if (!metadata.model3dPreview || metadata.model3dPreview.startsWith("blob:")) delete metadata.model3dPreview;
-        if (metadata.images) metadata.images = metadata.images.map((image) => (image.content?.startsWith("blob:") ? { ...image, content: "" } : image));
+        metadata.content = resourceUrl(metadata.storageKey, metadata.content) || undefined;
+        metadata.model3dPreview = resourceUrl(metadata.model3dPreviewKey, metadata.model3dPreview) || undefined;
+        if (metadata.images) metadata.images = metadata.images.map((image) => ({ ...image, content: resourceUrl(image.storageKey, image.content) }));
         return { ...node, metadata };
     });
     return { name: project.title, nodes, edges: project.connections, viewport: project.viewport };
@@ -105,10 +144,13 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
             if (!ready || applying || sent) return;
             const project = useCanvasStore.getState().openProject(projectId);
             if (!project) return;
-            const payload = graph(project);
-            if (signature(payload) === signature(acknowledged)) return;
+            const pending = pendingMedia(project);
+            if (!pending.size && signature(graph(project)) === signature(acknowledged)) return;
             sent = true;
             try {
+                if (pending.size) await persistMedia(pending);
+                const payload = graph(project);
+                if (signature(payload) === signature(acknowledged)) return;
                 const { state } = await fjAction(acknowledged ? "board.patch" : "board.update", { boardId: projectId, ...(acknowledged ? delta(acknowledged, payload) : payload) });
                 acknowledged = payload;
                 if (!queuedRemote || queuedRemote.revision < state.revision) queuedRemote = state;

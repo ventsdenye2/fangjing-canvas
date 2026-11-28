@@ -2,21 +2,41 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir, readFile, writeFile, rename, copyFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile, rename, copyFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const args=process.argv.slice(2), host=args.find(x=>x.startsWith('--host='))?.slice(7)||'manual';
 if(!['workbuddy','chatgpt','both','manual'].includes(host))throw Error('Use --host=workbuddy, chatgpt, both or manual');
-if(Number(process.versions.node.split('.')[0])<22)throw Error('Node.js 22.18+ required');
+const [major,minor]=process.versions.node.split('.').map(Number);
+if(major<22 || (major===22 && minor<18))throw Error('Node.js 22.18+ required');
 const npm=process.env.npm_execpath;
 function run(cmd,args,cwd=root){
  const r=spawnSync(cmd,args,{cwd,stdio:'inherit',windowsHide:true});
+ if(r.error)throw r.error;
  if(r.status!==0)throw Error('Command failed: '+cmd+' '+args.join(' '));
+}
+async function codexCommand(){
+ if(process.platform!=='win32')return ['codex'];
+ const lookup=(name)=>{
+  const result=spawnSync('where.exe',[name],{encoding:'utf8',windowsHide:true});
+  return result.stdout?.trim().split(/\r?\n/).filter(Boolean)??[];
+ };
+ const [native]=lookup('codex.exe');
+ if(native)return [native];
+ // A global npm install places codex.cmd on PATH, with its native binary elsewhere.
+ for(const shim of lookup('codex').filter(file=>/\.cmd$/i.test(file))){
+  const script=join(dirname(shim),'node_modules','@openai','codex','bin','codex.js');
+  if(await access(script).then(()=>true,()=>false))return [process.execPath,script];
+ }
+ throw Error('未找到 Codex CLI。请启动 ChatGPT 桌面端或安装 Codex CLI，再运行插件注册。');
 }
 if(!args.includes('--register-only')){
  if(!npm)throw Error('Start through npm run setup -- --host=workbuddy (or chatgpt)');
- for(const folder of ['.','studio/geometry','director-desk','web'])run(process.execPath,[npm,'ci','--include=optional',...(folder==='web'?['--legacy-peer-deps']:[]),'--no-audit','--no-fund'],resolve(root,folder));
- for(const folder of ['director-desk','web'])run(process.execPath,[npm,'run','build'],resolve(root,folder));
+ const prebuilt=args.includes('--prebuilt');
+ if(prebuilt)await access(join(root,'web','dist','index.html'));
+ const folders=prebuilt?['.','studio/geometry']:['.','studio/geometry','director-desk','web'];
+ for(const folder of folders)run(process.execPath,[npm,'ci','--include=optional',...(folder==='web'?['--legacy-peer-deps']:[]),'--no-audit','--no-fund'],resolve(root,folder));
+ if(!prebuilt)for(const folder of ['director-desk','web'])run(process.execPath,[npm,'run','build'],resolve(root,folder));
 }
 const home=process.env.FANGJING_INSTALL_HOME||join(homedir(),'.fangjing-canvas');
 await mkdir(home,{recursive:true,mode:0o700});
@@ -31,13 +51,9 @@ if(host==='workbuddy'||host==='both'){
  config.mcpServers??={};config.mcpServers['fangjing-canvas']=entry;await save(file,config);
 }
 if(host==='chatgpt'||host==='both'){
- // Use a native executable or invoke the installed npm CLI javascript directly.
- if(process.platform==='win32'){
- const lookup=spawnSync('where.exe',['codex.exe'],{encoding:'utf8',windowsHide:true});
- const exe=lookup.stdout.trim().split(/\r?\n/)[0];
- if(!exe)throw Error('Open ChatGPT Desktop plugin marketplace for this repository, or install the Codex CLI and rerun registration.');
- run(exe,['plugin','marketplace','add',root]);run(exe,['plugin','add','fangjing-canvas@fangjing-local']);
- }else{run('codex',['plugin','marketplace','add',root]);run('codex',['plugin','add','fangjing-canvas@fangjing-local']);}
+ const [command,...prefix]=await codexCommand();
+ run(command,[...prefix,'plugin','marketplace','add',root]);
+ run(command,[...prefix,'plugin','add','fangjing-canvas@fangjing-local']);
 }
 const {ensureService,base}=await import('./client.mjs');await ensureService();
 console.log('Dashboard: '+base+'/dashboard\n请在 Dashboard 的密码框填写 Tripo API Key，保存后点击测试连接。');

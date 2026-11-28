@@ -63,6 +63,9 @@ export default function VoxelViewport(props: Props) {
     const handlers = useRef(props);
     handlers.current = props;
     const [error, setError] = useState("");
+    const contentKey = props.scene
+        ? `${JSON.stringify(props.scene)}:${props.scene.instances.map(({ modelId }) => props.models.find(({ id }) => id === modelId)?.project.updatedAt || "").join(",")}`
+        : `${props.model?.id || ""}:${props.model?.project.updatedAt || ""}`;
     const runtime = useRef<{ world: THREE.Scene; content: THREE.Group; geometry: THREE.BoxGeometry; material: THREE.MeshStandardMaterial; camera: THREE.PerspectiveCamera; controls: OrbitControls; focused: string; outline?: THREE.BoxHelper } | null>(null);
 
     useEffect(() => {
@@ -176,7 +179,7 @@ export default function VoxelViewport(props: Props) {
             camera.position.copy(sphere.center).addScaledVector(new THREE.Vector3(1, 0.8, 1), radius * 2.1);
             controls.update();
         }
-    }, [props.model, props.models, props.scene]);
+    }, [contentKey]);
 
     useEffect(() => {
         const view = runtime.current;
@@ -191,7 +194,7 @@ export default function VoxelViewport(props: Props) {
             view.outline = new THREE.BoxHelper(instance, 0x9fbcff);
             view.world.add(view.outline);
         }
-    }, [props.selectedInstance, props.scene, props.models]);
+    }, [props.selectedInstance, contentKey]);
 
     return (
         <div className="fj-viewport-host" ref={host}>

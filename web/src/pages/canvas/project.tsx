@@ -4404,7 +4404,9 @@ function InfiniteCanvasPage() {
                     const response = await fetch(url);
                     if (!response.ok) throw new Error("无法读取所选节点的文件");
                     const blob = await response.blob();
-                    const extension = fangjingSelection.type === CanvasNodeType.Model3d ? "glb" : blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+                    const extension = fangjingSelection.type === CanvasNodeType.Model3d
+                        ? /fbx/i.test(metadata?.mimeType || blob.type) ? "fbx" : "glb"
+                        : blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
                     const title = fangjingSelection.title.replace(/[\\/:*?"<>|]/g, "_");
                     const result = await importFangjingFiles([new File([blob], title.endsWith(`.${extension}`) ? title : `${title}.${extension}`, { type: blob.type || metadata?.mimeType })]);
                     for (const id of result.result.assetIds) params.append("asset", id);
@@ -4577,6 +4579,7 @@ function InfiniteCanvasPage() {
                     onToggleAgent={toggleAgentPanel}
                     onDashboard={fangjing.online ? () => navigate(`/dashboard?board=${encodeURIComponent(projectId)}`) : undefined}
                     onVoxelize={fangjing.online && (fangjingSelection || fangjingPrompt) ? () => void sendSelectionToFangjing() : undefined}
+                    voxelizeLabel={fangjingSelection?.type === CanvasNodeType.Model3d ? "体素化所选模型" : "用所选素材建模"}
                     syncProblem={fangjing.problem}
                 />
 

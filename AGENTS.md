@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## 安装或使用方境无限画布
+
+本仓库的方境 Dashboard、工作区服务和 MCP 连接器随源码发布。接到安装请求时先读 [INSTALL_AGENT.md](INSTALL_AGENT.md)，以当前宿主运行 `npm run setup`。随后调用 `studio_open`，请用户在本机 Dashboard 的密码框中填写 Tripo Key。其他项目开发约定见下文。
+
 本文档用于约束本项目中的 AI / 自动化开发行为。开发时优先遵循本文件，其次遵循用户当前消息。
 
 ## 基本原则

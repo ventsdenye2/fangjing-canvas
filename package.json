@@ -6,6 +6,7 @@
         "setup": "node studio/install.mjs",
         "start": "node studio/server/index.mjs",
         "mcp": "node studio/mcp.mjs",
+        "test": "node --test studio/*.test.mjs studio/server/*.test.mjs studio/geometry/*.test.mjs",
         "dev": "node scripts/dev.mjs",
         "dev:agent": "node scripts/dev.mjs --agent"
     },

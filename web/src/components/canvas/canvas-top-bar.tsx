@@ -33,6 +33,7 @@ export function CanvasTopBar({
     onToggleAgent,
     onDashboard,
     onVoxelize,
+    voxelizeLabel,
     syncProblem,
 }: {
     title: string;
@@ -58,6 +59,7 @@ export function CanvasTopBar({
     onToggleAgent: () => void;
     onDashboard?: () => void;
     onVoxelize?: () => void;
+    voxelizeLabel?: string;
     syncProblem?: string;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
@@ -148,7 +150,7 @@ export function CanvasTopBar({
                 <div className="pointer-events-auto flex items-center gap-1.5">
                     <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
-                    {onVoxelize && <Button type="text" onClick={onVoxelize}>体素化所选模型</Button>}
+                    {onVoxelize && <Button type="text" onClick={onVoxelize}>{voxelizeLabel}</Button>}
                     {onDashboard ? <Button type="text" onClick={onDashboard}>方境工作台</Button> : <Button
                         type="text"
                         className="!h-10 !rounded-xl !px-3 !font-medium"

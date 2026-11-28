@@ -3,7 +3,7 @@ import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {z} from 'zod';
 import {readFile} from 'node:fs/promises';
 import {basename,isAbsolute} from 'node:path';
-import {deflateSync} from 'node:zlib';
+import {crc32,deflateSync} from 'node:zlib';
 import {base,ensureService,request} from './client.mjs';
 import {actionTypes} from './server/actions.mjs';
 
@@ -19,14 +19,46 @@ register('studio_import','Import user-selected absolute file paths on this compu
 });
 register('studio_action','Execute an editor operation. Inspect state for IDs. Use studio_help for fields. Return jobs immediately and poll studio_inspect. One undo entry per edit.',{type:z.enum(actionTypes),args:z.record(z.string(),z.unknown()).optional()},async({type,args})=>write({...args,type}));
 register('studio_help','List commands and argument examples.',{},async()=>json({actions:actionTypes,guide:await readFile(new URL('./actions.md',import.meta.url),'utf8')}));
-register('studio_view','Inspect a voxel asset visually from front, side or top. Coordinates in the image are model-local cells. Use to ground regional edits.',{modelId:z.string(),assetId:z.string().optional(),view:z.enum(['front','side','top'])},async({modelId,assetId,view})=>{
- const model=await request('/api/models/'+encodeURIComponent(modelId));const a=assetId?model.project.assets.find(x=>x.id===assetId):model.project.assets[0];if(!a)throw Error('Missing asset');
- const [u,v,d]=view==='top'?[0,2,1]:view==='side'?[2,1,0]:[0,1,2];const width=a.dimensions[u],height=a.dimensions[v],stride=1+width*3,raw=Buffer.alloc(stride*height,40),depth=new Float64Array(width*height).fill(-Infinity);
- for(let y=0;y<height;y++)raw[y*stride]=0;
- for(const [key,color] of Object.entries(a.cells)){const p=key.split(',').map(Number),x=p[u],y=height-1-p[v],index=y*width+x;if(p[d]<depth[index])continue;depth[index]=p[d];Buffer.from(color.slice(1,7),'hex').copy(raw,y*stride+1+3*x);}
- const {crc32}=await import('node:zlib');function chunk(name,data){const out=Buffer.alloc(data.length+12);out.writeUInt32BE(data.length);out.write(name,4);data.copy(out,8);out.writeUInt32BE(crc32(out.subarray(4,-4)),out.length-4);return out;}
- const ihdr=Buffer.alloc(13);ihdr.writeUInt32BE(width);ihdr.writeUInt32BE(height,4);ihdr[8]=8;ihdr[9]=2;
- const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',ihdr),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
- return {content:[{type:'image',mimeType:'image/png',data:png.toString('base64')},{type:'text',text:JSON.stringify({assetId:a.id,dimensions:a.dimensions,rightAxis:'xyz'[u],upAxis:'xyz'[v],nearAxis:'xyz'[d]})}]};
+const viewAxes={front:[0,1,2],side:[2,1,0],top:[0,2,1]};
+const viewName=z.enum(['front','side','top']);
+function pngChunk(name,data){
+ const out=Buffer.alloc(data.length+12);
+ out.writeUInt32BE(data.length);out.write(name,4);data.copy(out,8);
+ out.writeUInt32BE(crc32(out.subarray(4,-4)),out.length-4);
+ return out;
+}
+function projectionImage({width,height,raw}){
+ const header=Buffer.alloc(13);
+ header.writeUInt32BE(width);header.writeUInt32BE(height,4);header[8]=8;header[9]=2;
+ const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),pngChunk('IHDR',header),pngChunk('IDAT',deflateSync(raw)),pngChunk('IEND',Buffer.alloc(0))]);
+ return {type:'image',mimeType:'image/png',data:png.toString('base64')};
+}
+register('studio_view','Inspect front, side and top voxel projections for grounding model-local edits. Omit views to return all three, or request a subset.',{
+ modelId:z.string(),assetId:z.string().optional(),view:viewName.optional(),views:z.array(viewName).min(1).max(3).optional(),
+},async({modelId,assetId,view,views})=>{
+ if(view&&views)throw Error('Choose view or views');
+ const model=await request('/api/models/'+encodeURIComponent(modelId));
+ const asset=assetId?model.project.assets.find(x=>x.id===assetId):model.project.assets[0];
+ if(!asset)throw Error('Missing asset');
+ const projections=[...new Set(views??(view?[view]:Object.keys(viewAxes)))].map(name=>{
+  const [right,up,near]=viewAxes[name];
+  const width=asset.dimensions[right],height=asset.dimensions[up],stride=1+width*3;
+  const raw=Buffer.alloc(stride*height,40);
+  for(let y=0;y<height;y++)raw[y*stride]=0;
+  return {name,right,up,near,width,height,stride,raw,depth:new Int16Array(width*height).fill(-1)};
+ });
+ for(const key in asset.cells){
+  const cell=key.split(',').map(Number);
+  const rgb=parseInt(asset.cells[key].slice(1),16);
+  for(const {right,up,near,width,height,stride,raw,depth} of projections){
+   const x=cell[right],y=height-1-cell[up],index=y*width+x;
+   if(cell[near]<depth[index])continue;
+   depth[index]=cell[near];
+   raw.writeUIntBE(rgb,y*stride+1+3*x,3);
+  }
+ }
+ const axes=projections.map(({name,right,up,near,width,height})=>({view:name,width,height,rightAxis:'xyz'[right],upAxis:'xyz'[up],nearAxis:'xyz'[near]}));
+ const info={assetId:asset.id,dimensions:asset.dimensions,origin:asset.origin,voxelSize:asset.voxelSize,views:axes,...(axes.length===1?axes[0]:{})};
+ return {content:[...projections.map(projectionImage),{type:'text',text:JSON.stringify(info)}]};
 });
 await mcp.connect(new StdioServerTransport());

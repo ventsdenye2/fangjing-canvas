@@ -57,7 +57,11 @@ export default function FangjingDashboard() {
     }
     useEffect(() => watchFangjing(applyState, setConnected), []);
     useEffect(() => {
+        const title = window.document.title;
         window.document.title = "方境画布 · 工作台";
+        return () => {
+            window.document.title = title;
+        };
     }, []);
     useEffect(() => {
         if (!state || initialSetup.current) return;
@@ -81,6 +85,7 @@ export default function FangjingDashboard() {
     }, [settingsOpen]);
 
     const project = state?.project;
+    const prefabs = project?.models.filter(({ instanceId }) => !instanceId) || [];
     const docs = project?.documents || [];
     const selection = project?.selection;
     const viewScene = !sourceMode && (selection?.kind === "scene" || selection?.kind === "instance");
@@ -343,13 +348,13 @@ export default function FangjingDashboard() {
                             </div>
                             <h3>体素预制体</h3>
                             <div className="fj-list">
-                                {project.models.map((item) => (
+                                {prefabs.map((item) => (
                                     <button key={item.id} data-active={model?.id === item.id} onClick={() => selectModel(item.id)}>
                                         <Box size={15} />
                                         {item.name}
                                     </button>
                                 ))}
-                                {!project.models.length && <p>体素化后的模型会出现在这里。</p>}
+                                {!prefabs.length && <p>体素化后的模型会出现在这里。</p>}
                             </div>
                             <div className="fj-section-title">
                                 <h3>关卡场景</h3>
@@ -671,7 +676,7 @@ export default function FangjingDashboard() {
                                 </div>
                                 <select aria-label="待放置预制体" value={placementModel} onChange={(e) => setPlacementModel(e.target.value)}>
                                     <option value="">选择预制体…</option>
-                                    {project.models.map((item) => (
+                                    {prefabs.map((item) => (
                                         <option key={item.id} value={item.id}>
                                             {item.name}
                                         </option>
@@ -834,7 +839,7 @@ export default function FangjingDashboard() {
                                 稍后配置
                             </button>
                             <button type="button" disabled={pending || !(apiKey || settings?.configured)} onClick={() => saveSettings(true)}>
-                                测试连接
+                                {apiKey || settings?.region !== region || (settings?.proxy || "") !== proxy ? "保存并测试" : "测试连接"}
                             </button>
                             <button className="fj-primary" disabled={pending || !(apiKey || settings?.configured)} type="submit">
                                 保存设置
