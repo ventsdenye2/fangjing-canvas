@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { fjAction, fjRequest, importFangjingFiles, watchFangjing, type Board, type FjState } from "@/services/api/fangjing";
+import { fjAction, fjRequest, watchFangjing, type Board, type FjState } from "@/services/api/fangjing";
+import { publishLibraryBlob } from "@/services/api/project-library";
 import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import CanvasProjectPage from "./project";
+import { rememberFangjingBoard } from "./fangjing-entry";
 
 function boardProject(board: Board, local?: CanvasProject): CanvasProject {
     const now = new Date().toISOString();
@@ -76,30 +78,27 @@ function pendingMedia(project: CanvasProject) {
 }
 
 async function persistMedia(pending: ReturnType<typeof pendingMedia>) {
-    const files: { key: string; file: File }[] = [];
     for (const [key, { name, mime }] of pending) {
         const blob = await (key.startsWith("image:") ? getImageBlob(key) : getMediaBlob(key));
         if (!blob) continue;
         const type = mime || blob.type;
-        const extension = ({ "model/gltf-binary": "glb", "model/gltf+json": "gltf", "application/x-fbx": "fbx", "audio/mpeg": "mp3" } as Record<string, string>)[type] || type.split("/")[1]?.replace("jpeg", "jpg") || "bin";
         const safe = name.replace(/[\\/:*?"<>|]/g, "_") || "asset";
-        files.push({ key, file: new File([blob], safe.toLowerCase().endsWith(`.${extension}`) ? safe : `${safe}.${extension}`, { type }) });
+        const id = await publishLibraryBlob(type === blob.type ? blob : new Blob([blob], { type }), safe, `browser:storage:${key}`);
+        if (id) resourceUrls.set(key, `/api/resources/${id}`);
     }
-    if (!files.length) return;
-    const { result } = await importFangjingFiles(files.map(({ file }) => file));
-    result.assetIds.forEach((id, index) => resourceUrls.set(files[index].key, `/api/resources/${id}`));
 }
 
 function graph(project: CanvasProject) {
-    const nodes = project.nodes.map((node) => {
+    function portableNode(node: CanvasProject["nodes"][number]): CanvasProject["nodes"][number] {
         if (!node.metadata) return node;
         const metadata = { ...node.metadata };
         metadata.content = resourceUrl(metadata.storageKey, metadata.content) || undefined;
         metadata.model3dPreview = resourceUrl(metadata.model3dPreviewKey, metadata.model3dPreview) || undefined;
         if (metadata.images) metadata.images = metadata.images.map((image) => ({ ...image, content: resourceUrl(image.storageKey, image.content) }));
+        if (metadata.generatedOutput) metadata.generatedOutput = portableNode(metadata.generatedOutput);
         return { ...node, metadata };
-    });
-    return { name: project.title, nodes, edges: project.connections, viewport: project.viewport };
+    }
+    return { name: project.title, nodes: project.nodes.map(portableNode), edges: project.connections, viewport: project.viewport };
 }
 
 type Graph = ReturnType<typeof graph>;
@@ -180,6 +179,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
             lastRevision = state.revision;
             const local = useCanvasStore.getState().openProject(projectId);
             if (!local) return;
+            if (!ready) rememberFangjingBoard(projectId);
             ready = true;
             const board = state.project.boards.find(({ id }) => id === projectId);
             if (!board) {

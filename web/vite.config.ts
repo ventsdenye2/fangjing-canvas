@@ -9,6 +9,21 @@ import { parseChangelog } from "./src/lib/release";
 const webDir = dirname(fileURLToPath(import.meta.url));
 const localVersion = readFileSync(resolve(webDir, "../VERSION"), "utf8").trim() || "dev";
 const localChangelog = readFileSync(resolve(webDir, "../CHANGELOG.md"), "utf8");
+const studioApiPath = "^/api/(health|state|actions|events|library|resources|models|boards|directors|docs|bambu|tripo|creative)(/|\\?|$)";
+const studioApi = new RegExp(studioApiPath);
+
+function loopbackStudioApi(): Plugin {
+    return {
+        name: "loopback-studio-api",
+        configureServer(server) {
+            server.middlewares.use((req, res, next) => {
+                if (!studioApi.test(req.url ?? "") || ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) return next();
+                res.writeHead(403, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: "Local connection required" }));
+            });
+        },
+    };
+}
 
 // Expose /plugins/index.json with local plugin files from public/plugins.
 // The frontend can discover and list them when enabled; development reads the directory live, while builds emit a static registry.
@@ -40,10 +55,13 @@ function localPluginsManifest(): Plugin {
 
 export default defineConfig({
     base: process.env.VITE_BASE || "/",
-    plugins: [react(), localPluginsManifest()],
+    plugins: [react(), localPluginsManifest(), loopbackStudioApi()],
     // In dev the director desk runs its own Vite server (director-desk/, port 5174); proxy it so the iframe stays same-origin.
     server: {
-        proxy: { "/director-desk": { target: "http://127.0.0.1:5174", ws: true } },
+        proxy: {
+            "/director-desk": { target: "http://127.0.0.1:5174", ws: true },
+            [studioApiPath]: { target: `http://127.0.0.1:${process.env.FANGJING_STUDIO_PORT || process.env.FANGJING_PORT || 47831}` },
+        },
     },
     resolve: {
         alias: {

@@ -7,12 +7,14 @@ import {crc32,deflateSync} from 'node:zlib';
 import {base,ensureService,request} from './client.mjs';
 import {actionTypes} from './server/actions.mjs';
 
-const mcp=new McpServer({name:'fangjing-canvas',version:'1.0.0'});
+const mcp=new McpServer({name:'fangjing-canvas',version:'1.1.0'}, {instructions:'Open the canvas for the user. Consult existing project documents for context, then use document.save to maintain a concise private project summary of confirmed creative decisions, asset roles and unfinished work. Do this autonomously after meaningful changes. Never store credentials in documents. Generated and imported assets belong to the shared library. Place a new canvas node only when requested. For scene and voxel editing use the director on the same canvas.'});
 const json=(data)=>({content:[{type:'text',text:JSON.stringify(data,(key,v)=>key==='cells'?{count:Object.keys(v).length}:v)}]});
 function register(name,description,schema,fn){mcp.registerTool(name,{description,inputSchema:schema},async(args)=>{await ensureService();return fn(args);});}
 const write=async a=>{const r=await request('/api/actions',a);return json({revision:r.state?.revision,result:r.result});};
-register('studio_open','Start the shared local workspace. Show dashboard URL to user. If no key, prompt the user to enter Tripo API Key directly in its settings.',{},async()=>json({dashboard:base+'/dashboard',tripo:await request('/api/tripo/settings')}));
+register('studio_open','Open the shared canvas. Show its URL. Only ask for a Tripo key when configured is false. The user enters it directly in canvas settings.',{},async()=>json({canvas:base+'/',dashboard:base+'/dashboard',tripo:await request('/api/tripo/settings')}));
 register('studio_inspect','Read project, board graph, selection, scene instances, models and job progress. Model cell counts are summarized.',{},async()=>json(await request('/api/state?summary=1')));
+register('studio_library','List the assets available for placement in the canvas or director.',{},async()=>json(await request('/api/library')));
+register('studio_notes','List private project notes or read one by ID.',{id:z.string().optional()},async({id})=>json(await request(id ? '/api/docs/'+encodeURIComponent(id) : '/api/docs')));
 register('studio_import','Import user-selected absolute file paths on this computer, including OBJ with MTL/textures, GLB and Fangjing projects.',{paths:z.array(z.string()).min(1)},async({paths})=>{
  const files=[];for(const path of paths){if(!isAbsolute(path))throw Error('Use an absolute path');files.push({name:basename(path),data:(await readFile(path)).toString('base64')});}
  return write({type:'asset.import',files});

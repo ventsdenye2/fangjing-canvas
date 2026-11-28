@@ -55,5 +55,7 @@ if(host==='chatgpt'||host==='both'){
  run(command,[...prefix,'plugin','marketplace','add',root]);
  run(command,[...prefix,'plugin','add','fangjing-canvas@fangjing-local']);
 }
-const {ensureService,base}=await import('./client.mjs');await ensureService();
-console.log('Dashboard: '+base+'/dashboard\n请在 Dashboard 的密码框填写 Tripo API Key，保存后点击测试连接。');
+const {ensureService,base,request}=await import('./client.mjs');await ensureService();
+const {configured}=await request('/api/tripo/settings');
+console.log('方境画布 '+base+'/dashboard');
+console.log(configured ? 'Tripo 已配置。' : '请打开画布中的 Tripo 设置，填写 API Key，保存后点击测试连接。');

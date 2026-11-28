@@ -3,6 +3,10 @@ import { useDirectorStore } from "../store/directorStore";
 
 type StudioEntry = { id: string; name: string; project: DirectorProject; updatedAt: string };
 export type StudioSyncState = "loading" | "saved" | "saving" | "offline" | "conflict";
+let currentSync: ReturnType<typeof createStudioSync> | undefined;
+export function setCurrentStudioSync(sync: ReturnType<typeof createStudioSync> | undefined) { currentSync = sync; }
+export const flushStudioDirector = () => currentSync?.flush() ?? Promise.resolve(true);
+export const reloadStudioDirector = () => currentSync?.reload() ?? Promise.resolve();
 
 const toDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader();
@@ -184,6 +188,7 @@ export function createStudioSync(ready: Promise<void>, report: (state: StudioSyn
 
   return {
     scoped: Boolean(id),
+    get directorId() { return enabled ? id : null; },
     open,
     async flush() {
       await open;

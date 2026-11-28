@@ -7,7 +7,7 @@ export const actionTypes = [
     'scene.group', 'scene.ungroup', 'scene.duplicate', 'scene.visibility', 'scene.lock',
     'selection.set', 'history.undo', 'history.redo', 'version.save', 'version.restore', 'document.save',
     'board.create', 'board.update', 'board.patch', 'board.node.upsert', 'board.node.remove', 'board.edge.upsert', 'board.edge.remove',
-    'director.save', 'director.command',
+    'director.save', 'director.command', 'director.voxel.attach', 'director.export',
     'native.blender.import', 'native.bambu.open',
 ];
 
@@ -123,6 +123,7 @@ function editingModel(project, action) {
     const model = { ...source, scope: structuredClone(source.scope), id: randomUUID(), name: instance.name, instanceId: instance.id };
     model.project = { ...source.project, id: model.id, name: model.name };
     project.models.push(model);
+    instance.prefabModelId ??= source.id;
     instance.modelId = model.id;
     if (project.selection?.instanceId === instance.id) project.selection.modelId = model.id;
     return model;

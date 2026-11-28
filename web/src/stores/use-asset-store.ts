@@ -69,6 +69,11 @@ export const useAssetStore = create<AssetStore>()(
             hydrated: false,
             assets: [],
             addAsset: (asset) => {
+                if (asset.kind !== "text" && "storageKey" in asset.data && asset.data.storageKey) {
+                    const storageKey = asset.data.storageKey;
+                    const existing = get().assets.find((item) => item.kind === asset.kind && item.kind !== "text" && item.data.storageKey === storageKey);
+                    if (existing) return existing.id;
+                }
                 const now = new Date().toISOString();
                 const id = nanoid();
                 set((state) => ({ assets: [{ ...asset, id, createdAt: now, updatedAt: now } as Asset, ...state.assets] }));

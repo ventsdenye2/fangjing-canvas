@@ -24,7 +24,11 @@ function imageFileName(node: CanvasNodeData) {
     return `${title}.png`;
 }
 
-type DirectorDeskCanvasAsset = { sourceNodeId: string; kind: "model" | "image"; url: string; fileName: string; name: string; thumbUrl?: string };
+type DirectorDeskCanvasAsset = { sourceNodeId: string; kind: "model" | "image"; url: string; fileName: string; name: string; thumbUrl?: string; modelId?: string; resourceId?: string };
+function references(node: CanvasNodeData) {
+    const metadata = node.metadata as (CanvasNodeMetadata & { fangjingModelId?: string; resourceId?: string }) | undefined;
+    return { modelId: metadata?.fangjingModelId, resourceId: metadata?.resourceId ?? metadata?.content?.match(/\/api\/resources\/([^?#/]+)/)?.[1] };
+}
 type DirectorCapture = { dataUrl?: string; fileName?: string };
 
 async function saveDirectorCaptures(captures: DirectorCapture[]): Promise<Array<{ fileName?: string; image: UploadedImage }>> {
@@ -53,7 +57,7 @@ function listCanvasAssets(nodes: CanvasNodeData[]): DirectorDeskCanvasAsset[] {
     return nodes.flatMap((item): DirectorDeskCanvasAsset[] => {
         const url = item.metadata?.content;
         if (!url) return [];
-        if (item.type === CanvasNodeType.Model3d) return [{ sourceNodeId: item.id, kind: "model", url, fileName: modelFileName(item), name: item.title || item.id, thumbUrl: item.metadata?.model3dPreview }];
+        if (item.type === CanvasNodeType.Model3d) return [{ ...references(item), sourceNodeId: item.id, kind: "model", url, fileName: modelFileName(item), name: item.title || item.id, thumbUrl: item.metadata?.model3dPreview }];
         if (item.type === CanvasNodeType.Image) return [{ sourceNodeId: item.id, kind: "image", url, fileName: imageFileName(item), name: item.title || item.id, thumbUrl: url }];
         return [];
     });
@@ -101,7 +105,7 @@ export function CanvasDirectorDeskOverlay({
     const iframeRef = useRef<HTMLIFrameElement>(null);
     const [ready, setReady] = useState(false);
     // The iframe URL is fixed for the overlay's lifetime; changing it would reload the desk.
-    const [src] = useState(() => `${DIRECTOR_DESK_URL}?${new URLSearchParams({ instanceId: node.id, theme })}`);
+    const [src] = useState(() => `${DIRECTOR_DESK_URL}?${new URLSearchParams({ instanceId: node.id, directorId: (node.metadata as { fangjingDirectorId?: string })?.fangjingDirectorId || node.id, theme })}`);
     const latest = useRef({ node, nodes, onClose, onCreateImageNode, onUpdateNodeMetadata });
     latest.current = { node, nodes, onClose, onCreateImageNode, onUpdateNodeMetadata };
 
@@ -109,8 +113,8 @@ export function CanvasDirectorDeskOverlay({
     const connectedModels = connected.filter((item): item is CanvasNodeData => item?.type === CanvasNodeType.Model3d && Boolean(item.metadata?.content));
     const panorama = connected.find((item): item is CanvasNodeData => item?.type === CanvasNodeType.Image && Boolean(item.metadata?.content));
     const libraryAssets = listCanvasAssets(nodes);
-    const connectedKey = JSON.stringify([connectedModels.map((item) => [item.id, item.metadata?.content]), panorama?.metadata?.content]);
-    const libraryKey = JSON.stringify(libraryAssets.map((item) => [item.sourceNodeId, item.url, item.thumbUrl]));
+    const connectedKey = JSON.stringify([connectedModels.map((item) => [item.id, item.metadata?.content, references(item)]), panorama?.metadata?.content]);
+    const libraryKey = JSON.stringify(libraryAssets);
 
     // Push every canvas 3D / image node into the desk's library. Connected models still drop into the scene;
     // the first connected image still becomes the panorama, matching the previous behaviour.
@@ -119,7 +123,7 @@ export function CanvasDirectorDeskOverlay({
         if (!ready || !target) return;
         target.postMessage({ type: "storyai:director-desk-assets", payload: { assets: libraryAssets } }, window.location.origin);
         connectedModels.forEach((item) => {
-            target.postMessage({ type: "storyai:director-desk-model", payload: { sourceNodeId: item.id, url: item.metadata?.content, fileName: modelFileName(item), name: item.title } }, window.location.origin);
+            target.postMessage({ type: "storyai:director-desk-model", payload: { ...references(item), sourceNodeId: item.id, url: item.metadata?.content, fileName: modelFileName(item), name: item.title } }, window.location.origin);
         });
         if (panorama) {
             target.postMessage({ type: "storyai:director-desk-panorama", payload: { edgeId: `${panorama.id}->${node.id}`, sourceNodeId: panorama.id, imageUrl: panorama.metadata?.content, fileName: panorama.title } }, window.location.origin);

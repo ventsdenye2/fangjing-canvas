@@ -125,7 +125,9 @@ import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-manager-modal";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
-import { fjAction, fjRequest, importFangjingFiles, type FjState } from "@/services/api/fangjing";
+import { fjAction, fjRequest, importFangjingFiles, type TripoSettings } from "@/services/api/fangjing";
+import { FangjingTripoSettings } from "@/components/canvas/fangjing-tripo-settings";
+import { useFangjingHost } from "@/hooks/use-fangjing-host";
 import { useFangjingBoardSync } from "./fangjing-board-sync";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
 import {
@@ -197,6 +199,9 @@ function applyGeneratedVideo(item: CanvasNodeData, video: UploadedFile, extra: C
     };
 }
 
+let initialTripoSettingsChecked = false;
+const tripoSetupPromptSessionKey = "fangjing:tripo-prompt-shown";
+
 export default function CanvasPage() {
     const [mounted, setMounted] = useState(false);
 
@@ -215,6 +220,9 @@ function parameterSourceForNode(source: CanvasNodeData | undefined) {
 }
 
 function InfiniteCanvasPage() {
+    const studioHost = useFangjingHost();
+    const [tripoSettingsOpen, setTripoSettingsOpen] = useState(false);
+    const pendingTripo = useRef<(() => Promise<void>) | null>(null);
     const { message, modal } = App.useApp();
     const { t } = useTranslation();
     // Subscribe to the registry version so plugin registration changes rerender the canvas.
@@ -416,16 +424,16 @@ function InfiniteCanvasPage() {
     }, []);
 
     const completeVideoNodeTask = useCallback(
-        async (nodeId: string, config: Parameters<typeof buildGenerationConfig>[0], prompt: string, images: Parameters<typeof createVideoGenerationTask>[2], signal: AbortSignal, extra: CanvasNodeData["metadata"] = {}, videos: ReferenceVideo[] = [], audios: ReferenceAudio[] = []) => {
+        async (nodeId: string, config: Parameters<typeof buildGenerationConfig>[0], prompt: string, images: Parameters<typeof createVideoGenerationTask>[2], signal: AbortSignal, extra: CanvasNodeData["metadata"] = {}, videos: ReferenceVideo[] = [], audios: ReferenceAudio[] = [], updateNodes = setNodes) => {
             const history = trackGeneration({ nodeId, kind: "video", title: prompt.slice(0, 40) || t("canvas.projectPage.canvasVideo"), prompt, model: config.model });
             try {
                 const task = await createVideoGenerationTask(config, prompt, images, { signal, videos, audios });
                 history.task(task.id);
                 if (task.provider !== "plugin") {
-                    setNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model } } : item)));
+                    updateNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model } } : item)));
                 }
                 const video = await storeGeneratedVideo(await waitForVideoGenerationTask(config, task, { signal }));
-                setNodes((prev) => prev.map((item) => (item.id === nodeId ? applyGeneratedVideo(item, video, { prompt, model: config.model, ...extra }) : item)));
+                updateNodes((prev) => prev.map((item) => (item.id === nodeId ? applyGeneratedVideo(item, video, { prompt, model: config.model, ...extra }) : item)));
                 history.done({ storageKey: video.storageKey, mimeType: video.mimeType });
             } catch (error) {
                 history.fail(error);
@@ -1073,6 +1081,21 @@ function InfiniteCanvasPage() {
         setConnections(next.connections);
         setViewport(next.viewport);
     });
+
+    useEffect(() => {
+        if (!studioHost || !projectLoaded || initialTripoSettingsChecked) return;
+        try { if (sessionStorage.getItem(tripoSetupPromptSessionKey)) return; } catch { /* Storage may be unavailable. */ }
+        let active = true;
+        void fjRequest<TripoSettings>("/api/tripo/settings").then(({ configured }) => {
+            if (!active) return;
+            initialTripoSettingsChecked = true;
+            if (!configured) {
+                try { sessionStorage.setItem(tripoSetupPromptSessionKey, "1"); } catch { /* Use the per-page flag. */ }
+                setTripoSettingsOpen(true);
+            }
+        }).catch(() => undefined);
+        return () => { active = false; };
+    }, [projectLoaded, studioHost]);
 
     useEffect(() => {
         if (!projectLoaded) return;
@@ -3345,6 +3368,23 @@ function InfiniteCanvasPage() {
     const handleImageInputChange = useCallback(
         async (event: ReactChangeEvent<HTMLInputElement>) => {
             const picked = Array.from(event.target.files || []);
+            if (studioHost && picked.length) {
+                const target = uploadTargetRef.current?.nodeId;
+                uploadTargetRef.current = null;
+                event.target.value = "";
+                try {
+                    const { result } = await importFangjingFiles(picked);
+                    const existing = nodesRef.current.find(({ id }) => id === target);
+                    const index = existing ? picked.findIndex((file) => file.type.startsWith(`${existing.type}/`) || (existing.type === CanvasNodeType.Audio && isAudioFile(file)) || (existing.type === CanvasNodeType.Model3d && /\.(glb|gltf|fbx)$/i.test(file.name))) : -1;
+                    if (index >= 0) {
+                        const resourceId = result.assetIds[index];
+                        const asset = picked[index];
+                        setNodes((previous) => previous.map((node) => node.id === target ? { ...node, metadata: { ...node.metadata, content: `/api/resources/${resourceId}`, resourceId, mimeType: asset.type, storageKey: undefined, fangjingModelId: undefined, images: undefined, primaryImageId: undefined, status: NODE_STATUS_SUCCESS } } : node));
+                    }
+                    message.success("已导入工程素材库");
+                } catch (error) { message.error(error instanceof Error ? error.message : "素材导入失败"); }
+                return;
+            }
             const { models, resources, rest: others } = await splitModel3dFiles(picked);
             const files = others.filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/") || isAudioFile(f));
 
@@ -3473,12 +3513,16 @@ function InfiniteCanvasPage() {
             uploadTargetRef.current = null;
             event.target.value = "";
         },
-        [createAudioFileNode, createImageFileNode, createModel3dFileNodes, createVideoFileNode, screenToCanvas, size.height, size.width],
+        [createAudioFileNode, createImageFileNode, createModel3dFileNodes, createVideoFileNode, message, screenToCanvas, size.height, size.width, studioHost],
     );
 
     const handleDrop = useCallback(
         async (event: ReactDragEvent<HTMLDivElement>) => {
             event.preventDefault();
+            if (studioHost && event.dataTransfer.files.length) {
+                await importFangjingFiles(Array.from(event.dataTransfer.files)).then(() => message.success("已导入工程素材库")).catch((error: Error) => message.error(error.message));
+                return;
+            }
             const basePos = screenToCanvas(event.clientX, event.clientY);
             const { models, resources, rest } = await splitModel3dFiles(Array.from(event.dataTransfer.files));
             if (models.length) void createModel3dFileNodes(models, resources, basePos);
@@ -3498,7 +3542,7 @@ function InfiniteCanvasPage() {
                 }
             }
         },
-        [createAudioFileNode, createImageFileNode, createModel3dFileNodes, createVideoFileNode, screenToCanvas],
+        [createAudioFileNode, createImageFileNode, createModel3dFileNodes, createVideoFileNode, message, screenToCanvas, studioHost],
     );
 
     const startTitleEditing = useCallback(() => {
@@ -3518,11 +3562,31 @@ function InfiniteCanvasPage() {
         setContextMenu(null);
     }, []);
 
+    const setCanvasNodes = setNodes;
     const handleGenerateNode = useCallback(
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+            const writeBack = studioHost && Boolean(sourceNode);
+            const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
+            const preserveSource = writeBack && sourceNode?.type !== mode && !builtinPanel?.writeBackToSelf;
+            const generationId = preserveSource ? nanoid() : undefined;
+            const setNodes: typeof setCanvasNodes = preserveSource
+                ? (update) => setCanvasNodes((previous) => {
+                    const origin = previous.find(({ id }) => id === nodeId);
+                    if (!origin) return previous;
+                    const { generatedOutput, generatedOutputRunId, ...metadata } = origin.metadata || {};
+                    const output = generatedOutputRunId === generationId && generatedOutput
+                        ? generatedOutput
+                        : { ...origin, metadata };
+                    const draft = previous.map((node) => node.id === nodeId ? output : node);
+                    const next = (typeof update === "function" ? update(draft) : update).find(({ id }) => id === nodeId);
+                    if (!next) return previous;
+                    const result = { ...next, type: mode };
+                    return previous.map((node) => node.id === nodeId ? { ...node, metadata: { ...metadata, generatedOutput: result, generatedOutputRunId: generationId } } : node);
+                })
+                : setCanvasNodes;
             const generationConfig = nodeGenerationConfig(sourceNode, mode);
-            if (fangjing.online && mode === "model3d" && !isAiConfigReady(generationConfig, generationConfig.model)) {
+            if (studioHost && mode === "model3d" && !isAiConfigReady(generationConfig, generationConfig.model)) {
                 try {
                     const context = await hydrateNodeGenerationContext(buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, prompt));
                     const reference = sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
@@ -3530,25 +3594,25 @@ function InfiniteCanvasPage() {
                         : context.referenceImages[0];
                     const effectivePrompt = context.prompt.trim();
                     if (!effectivePrompt && !reference?.dataUrl) throw new Error("请输入建模提示词或连接参考图");
-                    let assetId: string | undefined;
-                    if (reference?.dataUrl) {
-                        const response = await fetch(reference.dataUrl);
-                        if (!response.ok) throw new Error("无法读取参考图");
-                        const blob = await response.blob();
-                        const extension = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-                        const name = reference.name.replace(/[\\/:*?"<>|]/g, "_");
-                        const imported = await importFangjingFiles([new File([blob], name.includes(".") ? name : `${name}.${extension}`, { type: blob.type })]);
-                        assetId = imported.result.assetIds[0];
-                    }
-                    const state = await fjRequest<FjState>("/api/state");
-                    if (!state.setup.tripoConfigured) {
-                        const params = new URLSearchParams({ board: projectId, node: nodeId, prompt: effectivePrompt });
-                        if (assetId) params.append("asset", assetId);
-                        navigate(`/dashboard?${params.toString()}`);
+                    const submit = async () => {
+                        let assetId: string | undefined;
+                        if (reference?.dataUrl) {
+                            const response = await fetch(reference.dataUrl);
+                            if (!response.ok) throw new Error("无法读取参考图");
+                            const blob = await response.blob();
+                            const extension = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+                            const name = reference.name.replace(/[\\/:*?"<>|]/g, "_");
+                            const imported = await importFangjingFiles([new File([blob], name.includes(".") ? name : `${name}.${extension}`, { type: blob.type })]);
+                            assetId = imported.result.assetIds[0];
+                        }
+                        await fjAction("tripo.submit", { boardId: projectId, nodeId, prompt: effectivePrompt, assetId });
+                    };
+                    if (!(await fjRequest<TripoSettings>("/api/tripo/settings")).configured) {
+                        pendingTripo.current = submit;
+                        setTripoSettingsOpen(true);
                         return;
                     }
-                    await fjAction("tripo.submit", { boardId: projectId, nodeId, prompt: effectivePrompt, assetId });
-                    message.success("已提交 Tripo 建模任务。结果将加入当前画布。");
+                    await submit();
                 } catch (error) {
                     message.error(error instanceof Error ? error.message : "无法提交建模任务");
                 }
@@ -3561,7 +3625,6 @@ function InfiniteCanvasPage() {
 
             // useBuiltinPanel.writeBackToSelf reuses built-in generation while writing the result back to the plugin node.
             // Image mode currently supports display-only nodes such as panoramas, with a useBuiltinPanel.promptPrefix.
-            const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
             if (sourceNode && builtinPanel?.writeBackToSelf && builtinPanel.mode === "image") {
                 const scene = prompt.trim();
                 if (!scene) return;
@@ -3625,7 +3688,7 @@ function InfiniteCanvasPage() {
                     const count = getGenerationCount(generationConfig.count);
                     const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
-                    const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
+                    const isEmptyImageNode = writeBack || (isImageNode && !sourceNode?.metadata?.content);
                     const sourceReference =
                         isImageNode && sourceNode?.metadata?.content
                             ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
@@ -3654,13 +3717,16 @@ function InfiniteCanvasPage() {
                             status: NODE_STATUS_LOADING,
                             images: imageIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" })),
                             ...generationMetadata,
+                            generationMode: "image",
                         },
                     };
 
                     setNodes((prev) => [
                         ...prev.map((node) =>
                             node.id === nodeId
-                                ? isConfigNode
+                                ? writeBack
+                                    ? { ...node, type: CanvasNodeType.Image, metadata: { ...node.metadata, ...rootNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined, primaryImageId: undefined, errorDetails: undefined } }
+                                    : isConfigNode
                                     ? {
                                           ...node,
                                           metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined },
@@ -3775,16 +3841,16 @@ function InfiniteCanvasPage() {
 
                 if (mode === "video") {
                     const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                    const isEmptyVideoNode = sourceNode?.type === CanvasNodeType.Video && !sourceNode.metadata?.content;
+                    const isEmptyVideoNode = writeBack || (sourceNode?.type === CanvasNodeType.Video && !sourceNode.metadata?.content);
                     const videoId = isEmptyVideoNode ? nodeId : nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
                     const videoNode: CanvasNodeData = {
                         id: videoId,
                         type: CanvasNodeType.Video,
                         title: effectivePrompt.slice(0, 32) || "Generated Video",
-                        position: isEmptyVideoNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
-                        width: isEmptyVideoNode ? sourceNode.width : spec.width,
-                        height: isEmptyVideoNode ? sourceNode.height : spec.height,
+                        position: isEmptyVideoNode ? parent : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
+                        width: isEmptyVideoNode ? sourceNode?.width ?? spec.width : spec.width,
+                        height: isEmptyVideoNode ? sourceNode?.height ?? spec.height : spec.height,
                         metadata: {
                             prompt: effectivePrompt,
                             status: NODE_STATUS_LOADING,
@@ -3796,12 +3862,13 @@ function InfiniteCanvasPage() {
                             watermark: generationConfig.videoWatermark,
                             videoMode: generationConfig.videoMode,
                             references: generationReferenceUrls(generationContext),
+                            generationMode: "video",
                         },
                     };
                     pendingChildIds = [videoId];
                     setNodes((prev) =>
                         isEmptyVideoNode
-                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode } : node))
+                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode, ...(writeBack && { metadata: { ...node.metadata, ...videoNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined } }) } : node))
                             : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), videoNode],
                     );
                     if (!isEmptyVideoNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
@@ -3815,7 +3882,7 @@ function InfiniteCanvasPage() {
                             watermark: generationConfig.videoWatermark,
                             videoMode: generationConfig.videoMode,
                             references: generationReferenceUrls(generationContext),
-                        }, generationContext.referenceVideos, generationContext.referenceAudios);
+                        }, generationContext.referenceVideos, generationContext.referenceAudios, setNodes);
                     } finally {
                         finishGenerationRequest(videoId, controller);
                     }
@@ -3824,22 +3891,22 @@ function InfiniteCanvasPage() {
 
                 if (mode === "model3d") {
                     const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Model3d];
-                    const isEmptyModel3dNode = sourceNode?.type === CanvasNodeType.Model3d && !sourceNode.metadata?.content;
+                    const isEmptyModel3dNode = writeBack || (sourceNode?.type === CanvasNodeType.Model3d && !sourceNode.metadata?.content);
                     const model3dId = isEmptyModel3dNode ? nodeId : nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
                     const model3dNode: CanvasNodeData = {
                         id: model3dId,
                         type: CanvasNodeType.Model3d,
                         title: effectivePrompt.slice(0, 32) || "Generated 3D",
-                        position: isEmptyModel3dNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
-                        width: isEmptyModel3dNode ? sourceNode.width : spec.width,
-                        height: isEmptyModel3dNode ? sourceNode.height : spec.height,
-                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildModel3dGenerationMetadata(generationConfig), references: generationReferenceUrls(generationContext) },
+                        position: isEmptyModel3dNode ? parent : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
+                        width: isEmptyModel3dNode ? sourceNode?.width ?? spec.width : spec.width,
+                        height: isEmptyModel3dNode ? sourceNode?.height ?? spec.height : spec.height,
+                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildModel3dGenerationMetadata(generationConfig), references: generationReferenceUrls(generationContext), generationMode: "model3d" },
                     };
                     pendingChildIds = [model3dId];
                     setNodes((prev) =>
                         isEmptyModel3dNode
-                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...model3dNode } : node))
+                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...model3dNode, ...(writeBack && { metadata: { ...node.metadata, ...model3dNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined, fangjingModelId: undefined } }) } : node))
                             : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), model3dNode],
                     );
                     if (!isEmptyModel3dNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: model3dId }]);
@@ -3899,22 +3966,22 @@ function InfiniteCanvasPage() {
 
                 if (mode === "audio") {
                     const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Audio];
-                    const isEmptyAudioNode = sourceNode?.type === CanvasNodeType.Audio && !sourceNode.metadata?.content;
+                    const isEmptyAudioNode = writeBack || (sourceNode?.type === CanvasNodeType.Audio && !sourceNode.metadata?.content);
                     const audioId = isEmptyAudioNode ? nodeId : nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
                     const audioNode: CanvasNodeData = {
                         id: audioId,
                         type: CanvasNodeType.Audio,
                         title: effectivePrompt.slice(0, 32) || "Generated Audio",
-                        position: isEmptyAudioNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y + ((sourceNode?.height || spec.height) - spec.height) / 2 },
-                        width: isEmptyAudioNode ? sourceNode.width : spec.width,
-                        height: isEmptyAudioNode ? sourceNode.height : spec.height,
-                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildAudioGenerationMetadata(generationConfig) },
+                        position: isEmptyAudioNode ? parent : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y + ((sourceNode?.height || spec.height) - spec.height) / 2 },
+                        width: isEmptyAudioNode ? sourceNode?.width ?? spec.width : spec.width,
+                        height: isEmptyAudioNode ? sourceNode?.height ?? spec.height : spec.height,
+                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildAudioGenerationMetadata(generationConfig), generationMode: "audio" },
                     };
                     pendingChildIds = [audioId];
                     setNodes((prev) =>
                         isEmptyAudioNode
-                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode } : node))
+                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode, ...(writeBack && { metadata: { ...node.metadata, ...audioNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined } }) } : node))
                             : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), audioNode],
                     );
                     if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
@@ -3935,16 +4002,16 @@ function InfiniteCanvasPage() {
                 const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : CanvasNodeType.Text];
                 const textConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
                 const parentPosition = sourceNode?.position || { x: 0, y: 0 };
-                const isEmptyTextNode = sourceNode?.type === CanvasNodeType.Text && !sourceTextContent;
+                const isEmptyTextNode = writeBack || (sourceNode?.type === CanvasNodeType.Text && !sourceTextContent);
                 const rootId = isEmptyTextNode ? nodeId : nanoid();
                 const textIds = Array.from({ length: textCount }, () => nanoid());
                 const rootNode: CanvasNodeData = {
                     id: rootId,
                     type: CanvasNodeType.Text,
                     title: effectivePrompt.slice(0, 32) || "Generated Text",
-                    position: isEmptyTextNode ? sourceNode.position : { x: parentPosition.x + parentConfig.width + 96, y: parentPosition.y + parentConfig.height / 2 - textConfig.height / 2 },
-                    width: isEmptyTextNode ? sourceNode.width : textConfig.width,
-                    height: isEmptyTextNode ? sourceNode.height : textConfig.height,
+                    position: isEmptyTextNode ? parentPosition : { x: parentPosition.x + parentConfig.width + 96, y: parentPosition.y + parentConfig.height / 2 - textConfig.height / 2 },
+                    width: isEmptyTextNode ? sourceNode?.width ?? textConfig.width : textConfig.width,
+                    height: isEmptyTextNode ? sourceNode?.height ?? textConfig.height : textConfig.height,
                     metadata: {
                         prompt: effectivePrompt,
                         status: NODE_STATUS_LOADING,
@@ -3954,12 +4021,13 @@ function InfiniteCanvasPage() {
                         textCount,
                         texts: textIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "" })),
                         primaryTextId: textIds[0],
+                        generationMode: "text",
                     },
                 };
                 pendingChildIds = [rootId];
                 setNodes((prev) =>
                     isEmptyTextNode
-                        ? prev.map((node) => (node.id === nodeId ? { ...node, ...rootNode } : node))
+                        ? prev.map((node) => (node.id === nodeId ? { ...node, ...rootNode, ...(writeBack && { metadata: { ...node.metadata, ...rootNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined } }) } : node))
                         : [...prev.map((node) => (node.id === nodeId && isConfigNode ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)), rootNode],
                 );
                 if (!isEmptyTextNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]);
@@ -4071,7 +4139,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [completeVideoNodeTask, fangjing.online, finishGenerationRequest, isAiConfigReady, message, navigate, nodeGenerationConfig, openConfigDialog, projectId, startGenerationRequest, t, trackGeneration],
+        [completeVideoNodeTask, finishGenerationRequest, isAiConfigReady, message, nodeGenerationConfig, openConfigDialog, projectId, setCanvasNodes, startGenerationRequest, studioHost, t, trackGeneration],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -4338,7 +4406,34 @@ function InfiniteCanvasPage() {
 
     const handleAssetInsert = useCallback(
         (payload: InsertAssetPayload) => {
-            if (payload.kind === "text") {
+            if (payload.kind === "library") {
+                const { item } = payload;
+                const type = { text: CanvasNodeType.Text, image: CanvasNodeType.Image, video: CanvasNodeType.Video, audio: CanvasNodeType.Audio, model3d: CanvasNodeType.Model3d, voxel: CanvasNodeType.Model3d, director: CanvasNodeType.DirectorDesk, file: undefined }[item.kind];
+                if (!type) return;
+                const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                const { width, height } = NODE_DEFAULT_SIZE[type];
+                void (async () => {
+                    let content = item.url;
+                    if (item.kind === "text" && item.url) {
+                        const response = await fetch(item.url);
+                        if (!response.ok) throw new Error("无法读取素材");
+                        content = await response.text();
+                    }
+                    const id = `${type}-${nanoid()}`;
+                    const node: CanvasNodeData = {
+                        id, type, title: item.name,
+                        position: { x: center.x - width / 2, y: center.y - height / 2 }, width, height,
+                        metadata: {
+                            content, status: NODE_STATUS_SUCCESS, resourceId: item.resourceId, mimeType: item.mime, bytes: item.size,
+                            naturalWidth: item.metadata?.width, naturalHeight: item.metadata?.height,
+                            fangjingModelId: item.kind === "voxel" ? item.modelId : undefined,
+                            fangjingDirectorId: item.kind === "director" ? item.metadata?.fangjingDirectorId : undefined,
+                        },
+                    };
+                    setNodes((previous) => [...previous, node]);
+                    setSelectedNodeIds(new Set([id]));
+                })().catch((error: Error) => message.error(error.message));
+            } else if (payload.kind === "text") {
                 insertAssistantText(payload.content, payload.title);
             } else if (payload.kind === "video") {
                 const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
@@ -4363,7 +4458,7 @@ function InfiniteCanvasPage() {
             }
             setAssetPickerOpen(false);
         },
-        [insertAssistantImage, insertAssistantText, screenToCanvas, size.height, size.width],
+        [insertAssistantImage, insertAssistantText, message, screenToCanvas, size.height, size.width],
     );
 
     // Memoize every callback and render function passed to CanvasNode.
@@ -4382,43 +4477,17 @@ function InfiniteCanvasPage() {
         setPreviewImageId(imageId || null);
     }, []);
     const handleNodeViewModel3d = useCallback((node: CanvasNodeData) => setPreviewModel3dNodeId(node.id), []);
-    const fangjingSelection = selectedNodes.find((node) => node.type === CanvasNodeType.Model3d || node.type === CanvasNodeType.Image);
-    const fangjingPrompt = selectedNodes.find((node) => node.type === CanvasNodeType.Text)?.metadata;
-    const sendSelectionToFangjing = async () => {
-        try {
-            const params = new URLSearchParams();
-            const prompt = fangjingPrompt?.content || fangjingPrompt?.prompt;
-            if (prompt) params.set("prompt", prompt);
-            if (fangjingSelection?.metadata?.fangjingModelId) params.set("model", fangjingSelection.metadata.fangjingModelId);
-            else if (fangjingSelection) {
-                const metadata = fangjingSelection.metadata;
-                const url = await resolveMediaUrl(metadata?.storageKey, metadata?.content || "");
-                if (!url) throw new Error("所选节点没有可用的文件");
-                if (url.startsWith("/api/resources/")) {
-                    const snapshot = await fjRequest<FjState>("/api/state");
-                    const resourceId = url.split("/").at(-1);
-                    const assetId = snapshot.project.assets.find((asset) => asset.resourceId === resourceId)?.id;
-                    if (assetId) params.append("asset", assetId);
-                }
-                if (!params.has("asset")) {
-                    const response = await fetch(url);
-                    if (!response.ok) throw new Error("无法读取所选节点的文件");
-                    const blob = await response.blob();
-                    const extension = fangjingSelection.type === CanvasNodeType.Model3d
-                        ? /fbx/i.test(metadata?.mimeType || blob.type) ? "fbx" : "glb"
-                        : blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-                    const title = fangjingSelection.title.replace(/[\\/:*?"<>|]/g, "_");
-                    const result = await importFangjingFiles([new File([blob], title.endsWith(`.${extension}`) ? title : `${title}.${extension}`, { type: blob.type || metadata?.mimeType })]);
-                    for (const id of result.result.assetIds) params.append("asset", id);
-                }
-            }
-            params.set("board", projectId);
-            const source = fangjingSelection || selectedNodes.find((node) => node.type === CanvasNodeType.Text);
-            if (source) params.set("node", source.id);
-            navigate(`/dashboard?${params.toString()}`);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "读入方境工作台失败");
-        }
+    const selectedModel = selectedNodes.find((node) => node.type === CanvasNodeType.Model3d && (node.metadata?.content || node.metadata?.fangjingModelId));
+    const openModelInDirector = () => {
+        if (!selectedModel) return;
+        const existing = connections.find((edge) => edge.fromNodeId === selectedModel.id && nodeById.get(edge.toNodeId)?.type === CanvasNodeType.DirectorDesk);
+        if (existing) { setPreviewDirectorDeskNodeId(existing.toNodeId); return; }
+        const desk = createCanvasNode(CanvasNodeType.DirectorDesk, { x: selectedModel.position.x + selectedModel.width + 80, y: selectedModel.position.y });
+        setNodes((previous) => [...previous, desk]);
+        setConnections((previous) => [...previous, { id: nanoid(), fromNodeId: selectedModel.id, toNodeId: desk.id }]);
+        setSelectedNodeIds(new Set([desk.id]));
+        setSelectedConnectionId(null);
+        setPreviewDirectorDeskNodeId(desk.id);
     };
     const handleNodeViewDirectorDesk = useCallback((node: CanvasNodeData) => setPreviewDirectorDeskNodeId(node.id), []);
     // Lets an Agent command open the desk overlay it targets; the overlay then registers itself as the receiver.
@@ -4577,11 +4646,20 @@ function InfiniteCanvasPage() {
                     agentOpen={agentPanelOpen}
                     compactAgentStatus={{ connected: localAgentConnected, enabled: localAgentEnabled, activity: localAgentActivity }}
                     onToggleAgent={toggleAgentPanel}
-                    onDashboard={fangjing.online ? () => navigate(`/dashboard?board=${encodeURIComponent(projectId)}`) : undefined}
-                    onVoxelize={fangjing.online && (fangjingSelection || fangjingPrompt) ? () => void sendSelectionToFangjing() : undefined}
-                    voxelizeLabel={fangjingSelection?.type === CanvasNodeType.Model3d ? "体素化所选模型" : "用所选素材建模"}
+                    onTripoSettings={studioHost ? () => setTripoSettingsOpen(true) : undefined}
+                    onEditModel={studioHost && selectedModel ? openModelInDirector : undefined}
                     syncProblem={fangjing.problem}
                 />
+
+                {tripoSettingsOpen && <FangjingTripoSettings
+                    onClose={() => { pendingTripo.current = null; setTripoSettingsOpen(false); }}
+                    onSaved={() => {
+                        const submit = pendingTripo.current;
+                        pendingTripo.current = null;
+                        setTripoSettingsOpen(false);
+                        if (submit) void submit().catch((error: Error) => message.error(error.message));
+                    }}
+                />}
 
                 <InfiniteCanvas
                     containerRef={containerRef}

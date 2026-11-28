@@ -88,6 +88,13 @@ test('studio shares live state, stores assets, edits instances independently, an
 
         const { assetIds } = await action('asset.import', { files: [{ name: 'triangle.obj', data: Buffer.from(triangleObj).toString('base64') }] });
         assert.equal(await (await fetch(`${base}/api/resources/${assetIds[0]}`)).text(), triangleObj);
+        const migrationFile = { name: 'Legacy text.txt', data: Buffer.from('legacy content').toString('base64'), identity: 'browser:asset:legacy' };
+        const legacy = await action('asset.import', { files: [migrationFile] });
+        assert.deepEqual(await action('asset.import', { files: [migrationFile] }), legacy);
+        const equivalent = await action('asset.import', { files: [{ ...migrationFile, name: 'Canvas node.txt', identity: 'browser:node:board:node:legacy' }] });
+        assert.deepEqual(equivalent, legacy);
+        const migrated = (await (await fetch(`${base}/api/library`)).json()).items.find(({ id }) => id === legacy.assetIds[0]);
+        assert.deepEqual(migrated.metadata.identities, ['browser:asset:legacy', 'browser:node:board:node:legacy']);
         await action('native.blender.import', { resourceIds: ['unknown'] }, 404);
         await action('native.bambu.open', { resourceId: assetIds[0] }, 400);
         const bambuImport = await action('asset.import', { files: [{ name: '打印.3mf', data: Buffer.from('3mf fixture').toString('base64') }] });
@@ -99,16 +106,18 @@ test('studio shares live state, stores assets, edits instances independently, an
         const voxelJob = await job((await action('voxel.submit', { assetIds, mode: 'shell', resolution: 32 })).jobId);
         assert.equal(voxelJob.status, 'succeeded', voxelJob.error);
         const board = await action('board.create', { name: 'Graph' });
-        await action('board.node.upsert', { boardId: board.id, node: { id: 'a', type: 'text', metadata: { content: 'note' } } });
+        await action('board.node.upsert', { boardId: board.id, node: { id: 'a', type: 'model3d', metadata: { status: 'loading' } } });
         const tripoJob = await job((await action('tripo.submit', { prompt: 'A test object', boardId: board.id, nodeId: 'a' })).jobId);
         assert.equal(tripoJob.status, 'succeeded', tripoJob.error);
         assert.equal(tripoJob.taskId, 'fake-tripo-task');
         const graph = (await state()).project.boards[0];
-        assert.equal(graph.nodes[1].type, 'model3d');
-        assert.equal(graph.nodes[1].metadata.content, `/api/resources/${tripoJob.assetIds[0]}`);
-        assert.equal(graph.edges[0].toNodeId, tripoJob.nodeIds[0]);
+        assert.equal(graph.nodes.length, 1);
+        assert.equal(graph.nodes[0].metadata.content, `/api/resources/${tripoJob.assetIds[0]}`);
+        assert.deepEqual(tripoJob.nodeIds, ['a']);
+        assert.deepEqual(graph.edges, []);
+        await action('board.node.upsert', { boardId: board.id, node: { id: 'new-remote', type: 'text' } });
         const merged = await action('board.patch', { boardId: board.id, nodes: { upsert: [{ ...graph.nodes[0], title: 'Retitled' }] } });
-        assert.deepEqual(merged.nodes[1], graph.nodes[1]);
+        assert.equal(merged.nodes[1].id, 'new-remote');
 
         const ambiguous = await action('tripo.submit', { prompt: 'Ambiguous', requestId: 'submission-a' });
         assert.equal((await job(ambiguous.jobId)).status, 'failed');
@@ -124,6 +133,11 @@ test('studio shares live state, stores assets, edits instances independently, an
 
         const modelId = voxelJob.modelId;
         const prefab = (await state()).project.models[0];
+        const sharedModel = (await (await fetch(`${base}/api/library`)).json()).items.find((item) => item.modelId === modelId);
+        assert.equal(sharedModel.kind, 'voxel');
+        const preview = await fetch(base + sharedModel.url);
+        assert.equal(preview.headers.get('content-type'), 'model/gltf-binary');
+        assert.equal(Buffer.from(await preview.arrayBuffer()).subarray(0, 4).toString(), 'glTF');
         const modelFiles = await readdir(join(dataDir, 'models'));
         assert.equal(modelFiles.length, 1);
         assert.doesNotMatch(await readFile(join(dataDir, 'studio.json'), 'utf8'), /"cells"/);
@@ -133,6 +147,10 @@ test('studio shares live state, stores assets, edits instances independently, an
         await action('model.paint', { modelId, edits: [{ x: 1000, y: 0, z: 0, color: '#ff0000' }] }, 400);
         assert.deepEqual((await state()).project.models[0], prefab);
         const scene = await action('scene.create', { name: 'Room' });
+        const oldDirector = (await (await fetch(`${base}/api/library`)).json()).items.find((item) => item.kind === 'director');
+        assert.equal(oldDirector.metadata.fangjingDirectorId, scene.id);
+        await action('board.node.upsert', { boardId: board.id, node: { id: 'director-node', type: 'director-desk', metadata: { fangjingDirectorId: scene.id } } });
+        assert.ok(!(await (await fetch(`${base}/api/library`)).json()).items.some((item) => item.kind === 'director'));
         const instance = await action('scene.place', { sceneId: scene.id, modelId, position: [10, 0, 0] });
         const original = await action('version.save', { name: 'Before edit' });
         assert.deepEqual(await readdir(join(dataDir, 'models')), modelFiles);

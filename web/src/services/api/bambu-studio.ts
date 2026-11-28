@@ -1,6 +1,7 @@
 import i18n from "@/i18n";
 import { fetchAgentJson } from "@/services/api/canvas-agent";
 import { getMediaBlob } from "@/services/file-storage";
+import { fjAction } from "@/services/api/fangjing";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 const text = (key: string, options?: Record<string, unknown>) => i18n.t(`canvas.bambuStudio.${key}`, options);
@@ -36,6 +37,12 @@ async function resolveBambuFile(node: CanvasNodeData): Promise<BambuFile> {
     const title = node.title?.trim() || node.id;
     const fileName = `${title.replace(/[\\/]/g, "_").slice(0, 64) || "model"}.3mf`;
     if (!isThreeMfNode(node)) throw new Error(text("needConvert", { name: title }));
+
+    const persisted = node.metadata?.model3dConvertedResourceId || (THREE_MF.test(node.metadata?.mimeType || "") ? node.metadata?.resourceId : undefined);
+    if (persisted) {
+        const { result } = await fjAction<{ url: string }>("native.bambu.open", { resourceId: persisted });
+        return { title, fileName, remoteUrl: result.url };
+    }
 
     const remoteUrl = node.metadata?.model3dConvertedUrl?.trim();
     if (remoteUrl && /^https?:\/\//i.test(remoteUrl) && THREE_MF.test(node.metadata?.model3dConvertedFormat || node.metadata?.model3dConvertedMime || "")) {

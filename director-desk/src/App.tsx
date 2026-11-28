@@ -4,7 +4,8 @@ import { X } from "lucide-react";
 import { DirectorDeskShell } from "./app/layout/DirectorDeskShell";
 import { DirectorCanvas } from "./editor/canvas/DirectorCanvas";
 import { initDirectorDeskHostBridge } from "./editor/io/hostBridge";
-import { createStudioSync, type StudioSyncState } from "./editor/io/studioSync";
+import { createStudioSync, setCurrentStudioSync, type StudioSyncState } from "./editor/io/studioSync";
+import { notifyVoxelError, startVoxelStudio, traverseStudioHistory, useVoxelStudio } from "./editor/io/voxelStudio";
 import { useDirectorStore } from "./editor/store/directorStore";
 
 function isEditableShortcutTarget(target: EventTarget | null) {
@@ -22,13 +23,19 @@ export default function App() {
   useEffect(() => {
     const session = createStudioSync(initDirectorDeskHostBridge(), setStudioStatus);
     sync.current = session;
+    setCurrentStudioSync(session);
+    let stopVoxels: (() => void) | undefined;
     const notifyReady = () => {
-      if (sync.current === session) window.parent?.postMessage({ type: "storyai:director-desk-ready" }, window.location.origin);
+      if (sync.current !== session) return;
+      if (session.directorId) stopVoxels = startVoxelStudio(session.directorId);
+      window.parent?.postMessage({ type: "storyai:director-desk-ready" }, window.location.origin);
     };
     if (session.scoped) void session.open.then(notifyReady, notifyReady);
     else notifyReady();
     return () => {
       sync.current = null;
+      setCurrentStudioSync(undefined);
+      stopVoxels?.();
       session.stop();
     };
   }, []);
@@ -56,9 +63,11 @@ export default function App() {
         return;
       }
 
-      if (key === "z" && !event.shiftKey) {
+      if (key === "z" || key === "y") {
         event.preventDefault();
-        useDirectorStore.getState().undo();
+        if (useVoxelStudio.getState().directorId) {
+          void traverseStudioHistory(key === "y" || event.shiftKey ? "history.redo" : "history.undo").catch(notifyVoxelError);
+        } else if (key === "z" && !event.shiftKey) useDirectorStore.getState().undo();
       }
     }
 

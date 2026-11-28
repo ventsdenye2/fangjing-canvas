@@ -11,6 +11,9 @@ import { getImageBlob, uploadImage } from "@/services/image-storage";
 import { cn } from "@/lib/utils";
 import { useAssetStore, type Asset, type AssetKind, type ImageAsset } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
+import { ProjectLibraryPanel } from "@/components/canvas/project-library-panel";
+import { useProjectLibrary } from "@/services/api/project-library";
+import { importFangjingFiles } from "@/services/api/fangjing";
 
 type AssetFormValues = {
     kind: AssetKind;
@@ -34,6 +37,8 @@ export default function AssetsPage() {
     const coverInputRef = useRef<HTMLInputElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const assetInputRef = useRef<HTMLInputElement>(null);
+    const projectFilesRef = useRef<HTMLInputElement>(null);
+    const projectLibrary = useProjectLibrary();
     const assets = useAssetStore((state) => state.assets);
     const addAsset = useAssetStore((state) => state.addAsset);
     const updateAsset = useAssetStore((state) => state.updateAsset);
@@ -192,6 +197,29 @@ export default function AssetsPage() {
         message.success(t("assets.deleted"));
         setDeletingAsset(null);
     };
+
+    if (projectLibrary.online) {
+        const items = projectLibrary.items.filter((item) => item.name.toLowerCase().includes(keyword.trim().toLowerCase()));
+        return (
+            <main className="h-full overflow-y-auto bg-background px-6 py-8">
+                <div className="mx-auto max-w-3xl">
+                    <h1 className="mb-4 text-2xl font-semibold">工程素材库</h1>
+                    <div className="mb-4 flex gap-2">
+                        <Input allowClear placeholder={t("assets.search")} value={keyword} onChange={(event) => setKeyword(event.target.value)} />
+                        <Button icon={<Upload className="size-4" />} onClick={() => projectFilesRef.current?.click()}>导入文件</Button>
+                        <Button onClick={() => assetInputRef.current?.click()}>导入旧素材包</Button>
+                        <input ref={assetInputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importAssetZip(event.target.files?.[0])} />
+                        <input ref={projectFilesRef} className="hidden" type="file" multiple onChange={(event) => {
+                            const files = Array.from(event.target.files ?? []);
+                            event.target.value = "";
+                            if (files.length) void importFangjingFiles(files).then(() => message.success("素材已导入")).catch((error: Error) => message.error(error.message));
+                        }} />
+                    </div>
+                    {items.length ? <ProjectLibraryPanel items={items} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无素材" />}
+                </div>
+            </main>
+        );
+    }
 
     return (
         <div className="flex h-full flex-col overflow-hidden bg-background text-stone-900 dark:text-stone-100">

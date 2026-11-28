@@ -1,4 +1,5 @@
 import { useDirectorStore } from "../store/directorStore";
+import { attachVoxelModel, notifyVoxelError, useVoxelStudio } from "./voxelStudio";
 
 interface HostPanoramaPayload {
   edgeId?: unknown;
@@ -12,6 +13,8 @@ interface HostModelPayload {
   url?: unknown;
   fileName?: unknown;
   name?: unknown;
+  modelId?: unknown;
+  resourceId?: unknown;
 }
 
 interface HostSessionPayload {
@@ -26,6 +29,8 @@ interface HostCanvasAssetPayload {
   fileName?: unknown;
   name?: unknown;
   thumbUrl?: unknown;
+  modelId?: unknown;
+  resourceId?: unknown;
 }
 
 export interface HostCanvasAsset {
@@ -35,6 +40,8 @@ export interface HostCanvasAsset {
   fileName: string;
   name: string;
   thumbUrl?: string;
+  modelId?: string;
+  resourceId?: string;
 }
 
 export interface HostCaptureItemPayload {
@@ -153,7 +160,9 @@ function parseCanvasAssets(payload: { assets?: unknown }) {
     const sourceNodeId = normalizeString((item as HostCanvasAssetPayload)?.sourceNodeId);
     const url = normalizeString((item as HostCanvasAssetPayload)?.url);
     const kind = (item as HostCanvasAssetPayload)?.kind === "image" ? "image" : (item as HostCanvasAssetPayload)?.kind === "model" ? "model" : null;
-    if (!sourceNodeId || !url || !kind) continue;
+    const modelId = normalizeString((item as HostCanvasAssetPayload)?.modelId);
+    const resourceId = normalizeString((item as HostCanvasAssetPayload)?.resourceId);
+    if (!sourceNodeId || (!url && !modelId) || !kind) continue;
     const fileName = normalizeString((item as HostCanvasAssetPayload)?.fileName) || (kind === "image" ? "画布图片.png" : "画布模型.glb");
     assets.push({
       sourceNodeId,
@@ -162,6 +171,8 @@ function parseCanvasAssets(payload: { assets?: unknown }) {
       fileName,
       name: normalizeString((item as HostCanvasAssetPayload)?.name) || fileName,
       thumbUrl: normalizeString((item as HostCanvasAssetPayload)?.thumbUrl) || undefined,
+      ...(modelId ? { modelId } : {}),
+      ...(resourceId ? { resourceId } : {}),
     });
   }
   return assets;
@@ -184,16 +195,26 @@ export function subscribeHostCanvasAssets(listener: (assets: HostCanvasAsset[]) 
   };
 }
 
-function importHostModel(payload: HostModelPayload) {
-  const url = normalizeString(payload.url);
-  if (!url) return;
+export async function importHostModel(payload: HostModelPayload) {
+  const modelId = normalizeString(payload.modelId);
+  const resourceId = normalizeString(payload.resourceId);
+  const url = normalizeString(payload.url) || (resourceId ? "/api/resources/" + encodeURIComponent(resourceId) : "");
+  if (!url && !modelId) return;
 
   const fileName = normalizeString(payload.fileName) || "画布模型.glb";
   const name = normalizeString(payload.name) || fileName;
   const sourceNodeId = normalizeString(payload.sourceNodeId);
   if (!sourceNodeId) return;
 
-  useDirectorStore.getState().upsertHostModelAsset({ hostSourceId: sourceNodeId, name, fileName, url });
+  const store = useDirectorStore.getState();
+  store.upsertHostModelAsset({ hostSourceId: sourceNodeId, name, fileName, url, ...(resourceId ? { studioAssetIds: [resourceId] } : {}) });
+  if (!modelId || !useVoxelStudio.getState().directorId) return;
+  const project = useDirectorStore.getState().project;
+  const asset = project.assets.find(item => item.sourceType === "model" && item.hostSourceId === sourceNodeId);
+  const object = project.objects.find(item => item.assetRefId === asset?.id && asset);
+  if (object && object.voxel?.modelId !== modelId) {
+    await attachVoxelModel(modelId, { objectId: object.id, sourceAssetIds: resourceId ? [resourceId] : undefined });
+  }
 }
 
 // Host messages are applied in order; a session switch reads storage, so later imports wait for it.
@@ -264,7 +285,7 @@ function handleHostMessage(event: MessageEvent) {
   }
 
   if (event.data?.type === "storyai:director-desk-model") {
-    hostMessageQueue = hostMessageQueue.then(() => importHostModel(payload as HostModelPayload));
+    hostMessageQueue = hostMessageQueue.then(() => importHostModel(payload as HostModelPayload)).catch(notifyVoxelError);
     return;
   }
 
@@ -298,7 +319,8 @@ export function initDirectorDeskHostBridge() {
   initialized = true;
   applyDirectorDeskTheme(getInitialHostTheme() ?? "dark");
   // Load the scene named in the URL first; host messages queue behind it.
-  const initialScope = new URLSearchParams(window.location.search).get("instanceId");
+  const parameters = new URLSearchParams(window.location.search);
+  const initialScope = parameters.get("directorId") || parameters.get("instanceId");
   hostMessageQueue = hostMessageQueue.then(() => useDirectorStore.getState().openScopedScene(initialScope));
   window.addEventListener("message", handleHostMessage);
   subscribeToPanoramaRemoval();

@@ -84,6 +84,7 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             const pathname = decodeURIComponent(url.pathname);
             if (req.method === 'GET' && pathname === '/api/health') return json(res, { service: 'fangjing-canvas' });
             if (req.method === 'GET' && pathname === '/api/state') return json(res, await service.view({ summary: url.searchParams.get('summary') === '1' }));
+            if (req.method === 'GET' && pathname === '/api/library') return json(res, service.library());
             if (req.method === 'POST' && pathname === '/api/actions') return json(res, await service.dispatch(await jsonBody(req), { origin: `http://${req.headers.host}` }));
             if (pathname === '/api/tripo/settings' || pathname === '/api/tripo/test') {
                 const { handleTripoSettings } = tripo ?? await import('../tripo.mjs');
@@ -98,14 +99,21 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
                 await handleCreative(req, res, pathname, { dataDir, service });
                 return;
             }
-            if (req.method === 'GET' && pathname === '/api/events') {
+            if (req.method === 'GET' && (pathname === '/api/events' || pathname === '/api/library/events')) {
                 res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
                 res.flushHeaders();
                 let previous = -1;
+                let previousItems;
                 const emit = (value) => {
                     if (value.revision < previous || res.destroyed) return;
                     previous = value.revision;
-                    res.write(`id: ${value.revision}\nevent: change\ndata: ${JSON.stringify(value)}\n\n`);
+                    if (pathname === '/api/library/events') {
+                        const library = service.library();
+                        const content = JSON.stringify(library.items);
+                        if (content === previousItems) return;
+                        previousItems = content;
+                        res.write(`id: ${library.revision}\nevent: change\ndata: {"revision":${library.revision},"items":${content}}\n\n`);
+                    } else res.write(`id: ${value.revision}\nevent: change\ndata: ${JSON.stringify(value)}\n\n`);
                 };
                 clients.add(res);
                 service.events.on('change', emit);
@@ -119,6 +127,12 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (req.method === 'GET' && pathname === '/api/docs') return json(res, { documents: service.documents() });
             if (req.method === 'GET' && pathname.startsWith('/api/docs/')) return json(res, service.document(pathname.slice('/api/docs/'.length)));
             if (req.method === 'GET' && pathname.startsWith('/api/directors/')) return json(res, service.director(pathname.slice('/api/directors/'.length)));
+            const preview = /^\/api\/models\/([^/]+)\/preview\.glb$/.exec(pathname);
+            if (req.method === 'GET' && preview) {
+                const bytes = await service.preview(preview[1]);
+                res.writeHead(200, { 'Content-Type': 'model/gltf-binary', 'Cache-Control': 'no-cache', 'Content-Length': bytes.byteLength });
+                return res.end(bytes);
+            }
             if (req.method === 'GET' && pathname.startsWith('/api/models/')) return json(res, service.model(pathname.slice('/api/models/'.length)));
             if (req.method === 'GET' && pathname.startsWith('/api/boards/')) return json(res, lookup((await service.view()).project.boards, pathname.slice('/api/boards/'.length), 'Board'));
             if (['HEAD', 'GET'].includes(req.method) && pathname.startsWith('/api/bambu/files/')) {

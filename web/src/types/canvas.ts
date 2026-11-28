@@ -31,6 +31,7 @@ export type CanvasImageGenerationType = "generation" | "edit";
 
 export type CanvasNodeImage = {
     id: string;
+    resourceId?: string;
     status: CanvasNodeStatus;
     errorDetails?: string;
     content: string;
@@ -43,6 +44,7 @@ export type CanvasNodeImage = {
 
 export type CanvasNodeText = {
     id: string;
+    resourceId?: string;
     status: CanvasNodeStatus;
     errorDetails?: string;
     content: string;
@@ -90,6 +92,12 @@ export type CanvasNodeMetadata = {
     videoTaskProvider?: "openai" | "gemini";
     model3dTaskId?: string;
     fangjingModelId?: string;
+    fangjingDirectorId?: string;
+    resourceId?: string;
+    model3dConvertedResourceId?: string;
+    generatedAssetIds?: string[];
+    generatedOutput?: CanvasNodeData;
+    generatedOutputRunId?: string;
     model3dPreview?: string;
     model3dPreviewKey?: string;
     model3dTexture?: string;

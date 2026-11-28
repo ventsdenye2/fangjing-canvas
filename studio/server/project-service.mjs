@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -8,7 +8,8 @@ import { composeScene } from '../scene-operations.mjs';
 import { bambuLink, sendBlenderAssets } from './native-assets.mjs';
 
 const timestamp = () => new Date().toISOString();
-const assetMimes = { '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.3mf': 'model/3mf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
+const assetMimes = { '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.obj': 'model/obj', '.fbx': 'model/fbx', '.stl': 'model/stl', '.3mf': 'model/3mf', '.vxlproj': 'application/x-voxel-project', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.txt': 'text/plain', '.md': 'text/markdown', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav' };
+import { reflectScenes, applyDirector, attachVoxel, normalizeExport } from '../geometry/director-links.mjs';
 const projectActionTypes = actionTypes.filter((type) => /^(project|scene|selection|document|board)\.|^model\.(paint|region|scope)$/.test(type) && type !== 'scene.export');
 
 async function configured(dataDir) {
@@ -56,23 +57,17 @@ function attachGeneratedAsset(project, input, kind, asset, text) {
     const board = project.boards.find(({ id }) => id === input.boardId);
     if (!board) return null;
     const from = board.nodes.find(({ id }) => id === input.nodeId);
-    const fill = from?.type === kind && from.metadata?.status === 'loading' && !from.metadata.content;
-    const node = {
-        id: fill ? from.id : randomUUID(), type: kind, title: input.name || asset.name,
-        position: fill ? from.position : { x: (from?.position?.x ?? 0) + (from?.width ?? 0) + (from ? 64 : 0), y: from?.position?.y ?? 0 },
-        width: fill ? from.width : 320,
-        height: fill ? from.height : 220,
-        metadata: {
-            ...fill && from.metadata, content: text ?? asset.url, mimeType: asset.mime, bytes: asset.size,
+    if (!from) return null;
+    const metadata = { ...from.metadata, generatedAssetIds: [...new Set([...(from.metadata?.generatedAssetIds ?? []), asset.id])] };
+    if (from.type === kind) {
+        Object.assign(metadata, {
+            content: text ?? asset.url, storageKey: undefined, mimeType: asset.mime, bytes: asset.size,
             status: 'success', generationMode: kind, resourceId: asset.id, prompt: input.prompt,
             ...asset.metadata?.taskId && { model3dSourceTaskId: asset.metadata.taskId },
-        },
-    };
-    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node });
-    if (from && !fill) {
-        reduceProject(project, { type: 'board.edge.upsert', boardId: board.id, edge: { id: randomUUID(), fromNodeId: from.id, toNodeId: node.id } });
+        });
     }
-    return node.id;
+    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...from, metadata } });
+    return from.id;
 }
 
 export async function openProjectService({ dataDir, geometry: providedGeometry, tripo: providedTripo, creative: providedCreative }) {
@@ -86,6 +81,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     const active = new Map();
     const cellCounts = new WeakMap();
     const modelFiles = new WeakMap();
+    const modelPreviews = new WeakMap();
     let storage;
     const geometry = () => providedGeometry ?? import('../geometry/index.mjs');
     const tripo = () => providedTripo ?? import('../tripo.mjs');
@@ -153,7 +149,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                 }
                 models.push(model);
             }
-            return { ...snapshot, models };
+            return reflectScenes({ ...snapshot, models });
         });
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -222,14 +218,23 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         const relativePath = path.split('/').every((segment) => segment && segment !== '.' && segment !== '..' && !segment.includes(':')) ? path : name;
         const bytes = entry.bytes ?? await readFile(entry.path);
         const mime = typeof entry.mime === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(entry.mime) ? entry.mime : assetMimes[extname(name).toLowerCase()] || 'application/octet-stream';
-        const resource = { id, name, relativePath, mime, size: bytes.byteLength, url: `/api/resources/${id}` };
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        const existing = draft.resources.find((resource) => resource.digest === digest && (resource.relativePath === relativePath || (/^(text|image|video|audio)\//.test(mime) && resource.mime === mime)));
+        if (existing) return { ...existing, resourceId: existing.id };
+        const resource = { id, name, relativePath, mime, size: bytes.byteLength, digest, url: `/api/resources/${id}` };
         draft.resources.push(resource);
         await writeFile(join(resourceDirectory, id), bytes, { flag: 'wx' });
         return { id, resourceId: id, ...resource };
     }
 
     function addAsset(project, resource, metadata) {
-        const asset = { ...resource, ...metadata && { metadata } };
+        const existing = project.assets.find(({ id }) => id === resource.id);
+        if (existing) {
+            if (metadata) existing.metadata = { ...metadata, ...existing.metadata, identities: [...new Set([...(existing.metadata?.identities ?? []), ...(metadata.identities ?? [])])] };
+            return existing;
+        }
+        const { digest, ...fields } = resource;
+        const asset = { ...fields, createdAt: timestamp(), ...metadata && { metadata } };
         project.assets.push(asset);
         return asset;
     }
@@ -280,7 +285,14 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                     ? await providedGeometry.voxelize({ ...input, files: sources, signal, progress })
                     : await workerVoxelize({ ...input, files: sources }, signal, progress);
                 await jobUpdate(id, (job, draft) => {
-                    const model = changeProject(draft, (project) => addModel(project, result.project, input.name, id));
+                    const model = changeProject(draft, (project) => {
+                        const model = addModel(project, result.project, input.name, id);
+                        const director = project.directorProjects?.find(d => d.id === input.directorId);
+                        if (director && (!input.objectId || director.project.objects.some(o => o.id === input.objectId))) {
+                            attachVoxel(project, { ...input, modelId:model.id, sourceAssetIds:input.assetIds });
+                        }
+                        return model;
+                    });
                     Object.assign(job, { status: 'succeeded', progress: 1, warnings: result.warnings ?? [], modelId: model.id, result: { modelId: model.id } });
                 });
                 return;
@@ -363,8 +375,18 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                     draft.project = { ...draft.project };
                     return reduceProject(draft.project, action);
                 }
-                if (projectActionTypes.includes(action.type)) return changeProject(draft, (project) => reduceProject(project, action));
+                if (action.type === 'board.update' && action.ifMissing) {
+                    const existing = draft.project.boards.find(({ id }) => id === action.boardId);
+                    if (existing) return existing;
+                }
+                if (projectActionTypes.includes(action.type)) return changeProject(draft, (project) => {
+                    const result = reduceProject(project, action);
+                    if (action.type.startsWith('scene.') || action.instanceId) reflectScenes(project);
+                    return result;
+                });
                 switch (action.type) {
+                    case 'director.voxel.attach':
+                        return changeProject(draft, project => attachVoxel(project, action));
                     case 'director.save':
                     case 'director.command': {
                         const { saveDirectorProject, runDirectorProjectCommand } = await creative();
@@ -372,12 +394,21 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                             const current = draft.project.directorProjects?.find(({ id }) => id === (action.directorId ?? action.id));
                             if ((current?.updatedAt ?? null) !== action.expectedUpdatedAt) fail('Director project has changed', 409);
                         }
-                        return changeProject(draft, (project) => action.type === 'director.save' ? saveDirectorProject(project, action) : runDirectorProjectCommand(project, action));
+                        return changeProject(draft, project => {
+                            const previous = structuredClone(project.directorProjects?.find(d => d.id === (action.directorId ?? action.id))?.project.objects ?? []);
+                            const result = action.type === 'director.save' ? saveDirectorProject(project, action) : runDirectorProjectCommand(project, action);
+                            const director = project.directorProjects.find(d => d.id === (action.directorId ?? action.id ?? result.id));
+                            applyDirector(project, director, previous);
+                            return result;
+                        });
                     }
                     case 'asset.import': {
                         if (!Array.isArray(action.files) || !action.files.length) fail('Expected files');
                         const imported = [];
                         for (const entry of action.files) {
+                            const identity = entry?.identity === undefined ? null : required(entry.identity, 'asset identity');
+                            const known = identity && draft.project.assets.find(({ metadata }) => metadata?.identities?.includes(identity));
+                            if (known) { imported.push({ asset: known }); continue; }
                             if (typeof entry?.data !== 'string' || !entry.data || !/^[A-Za-z\d+/]*={0,2}$/.test(entry.data) || entry.data.length % 4 === 1) fail('Expected base64 file data');
                             const bytes = Buffer.from(entry.data, 'base64');
                             if (!bytes.length || bytes.toString('base64').replace(/=+$/, '') !== entry.data.replace(/=+$/, '')) fail('Expected valid base64 file data');
@@ -387,11 +418,14 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                                 try { project = await (await geometry()).readProject(bytes); }
                                 catch (error) { fail(`Invalid voxel project: ${error.message}`); }
                             }
-                            imported.push({ project, asset: await saveResource(draft, { ...entry, bytes }) });
+                            const metadata = entry.metadata && typeof entry.metadata === 'object' && !Array.isArray(entry.metadata) ? entry.metadata : {};
+                            imported.push({ project, asset: await saveResource(draft, { ...entry, bytes }), metadata: { ...metadata, identities: identity ? [identity] : [] } });
                         }
+                        if (imported.every((item) => !item.metadata)) return { assetIds: imported.map(({ asset }) => asset.id), modelIds: imported.flatMap(({ asset }) => asset.modelId ? [asset.modelId] : []) };
                         const modelIds = changeProject(draft, (project) => imported.flatMap((item) => {
-                            addAsset(project, item.asset);
-                            return item.project ? [addModel(project, item.project).id] : [];
+                            const asset = addAsset(project, item.asset, item.metadata);
+                            if (item.project && !asset.modelId) asset.modelId = addModel(project, item.project).id;
+                            return asset.modelId ? [asset.modelId] : [];
                         }));
                         return { assetIds: imported.map(({ asset }) => asset.id), modelIds };
                     }
@@ -400,7 +434,12 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         if (!Array.isArray(assetIds) || !assetIds.length) fail('Expected source asset IDs');
                         assetIds.forEach((id) => lookup(draft.project.assets, id, 'Source asset'));
                         if (![32, 64, 128, 256, 512].includes(resolution) || !['shell', 'solid'].includes(mode)) fail('Invalid voxel resolution or mode');
-                        return enqueue(draft, 'voxel', { assetIds, name, resolution, mode });
+                        const { directorId, objectId } = action;
+                        if (objectId || directorId) {
+                            const director = lookup(draft.project.directorProjects ?? [], directorId, 'Director');
+                            if (objectId) lookup(director.project.objects, objectId, 'Director object');
+                        }
+                        return enqueue(draft, 'voxel', { assetIds, name, resolution, mode, directorId, objectId });
                     }
                     case 'tripo.submit': {
                         const { type, expectedRevision, requestId, prompt, assetId, views, assetIds = [], ...options } = action;
@@ -436,14 +475,19 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         if (job.submissionStarted && !job.taskId) fail('Tripo submission outcome is unknown. Check the provider before submitting again.', 409);
                         return enqueue(draft, job.kind, job.input, { taskId: job.taskId });
                     }
+                    case 'director.export':
                     case 'model.export':
                     case 'scene.export': {
                         const { format } = action;
                         if (!['glb', 'vxlproj', 'forgeax'].includes(format)) fail('Invalid export format');
-                        const model = action.type === 'scene.export' ? composeScene(draft.project, action.sceneId) : lookup(draft.project.models, action.modelId, 'Model').project;
+                        const sceneId = action.directorId ?? action.sceneId;
+                        const model = action.type === 'model.export' ? lookup(draft.project.models, action.modelId, 'Model').project : normalizeExport(draft.project, sceneId, composeScene(draft.project, sceneId));
                         const bytes = await (await geometry()).exportProject(model, format);
                         const extension = format === 'forgeax' ? 'zip' : format;
-                        return saveResource(draft, { name: `${model.name}.${extension}`, bytes, mime: extension === 'zip' ? 'application/zip' : undefined });
+                        const resource = await saveResource(draft, { name: `${model.name}.${extension}`, bytes, mime: extension === 'zip' ? 'application/zip' : undefined });
+                        draft.project = { ...draft.project, assets: [...draft.project.assets] };
+                        if (!draft.project.assets.some(({ id }) => id === resource.id)) addAsset(draft.project, resource, { format });
+                        return resource;
                     }
                     case 'history.undo':
                     case 'history.redo': {
@@ -481,8 +525,36 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     }
     schedule();
 
+    function library() {
+        const items = storage.project.assets.map((asset) => {
+            const mime = asset.mime || 'application/octet-stream';
+            const mediaKind = mime.split('/')[0];
+            const kind = ['image', 'video', 'audio', 'text'].includes(mediaKind) ? mediaKind
+                : (/\.(glb|gltf|obj|fbx|stl|usdz|3mf)$/i.test(asset.name) || mime.startsWith('model/')) ? 'model3d' : 'file';
+            return { ...asset, kind, url: asset.url ?? `/api/resources/${asset.resourceId ?? asset.id}` };
+        });
+        for (const model of storage.project.models) {
+            if (!model.instanceId) items.push({ id: model.id, kind: 'voxel', name: model.name, modelId: model.id, mime: 'model/gltf-binary', url: `/api/models/${model.id}/preview.glb`, createdAt: model.createdAt });
+        }
+        const placedDirectors = new Set(storage.project.boards.flatMap(({ nodes }) => nodes.filter((node) => node.type === 'director-desk').map((node) => node.metadata?.fangjingDirectorId ?? node.id)));
+        for (const scene of storage.project.scenes) {
+            if (!placedDirectors.has(scene.id)) items.push({ id: scene.id, kind: 'director', name: scene.name, metadata: { fangjingDirectorId: scene.id } });
+        }
+        return { revision: storage.revision, items };
+    }
+
+    function preview(id) {
+        const { project } = lookup(storage.project.models, id, 'Model');
+        if (!modelPreviews.has(project)) {
+            const task = Promise.resolve(geometry()).then((engine) => engine.exportProject(project, 'glb'));
+            modelPreviews.set(project, task);
+            task.catch(() => modelPreviews.delete(project));
+        }
+        return modelPreviews.get(project);
+    }
+
     return {
-        events, view, dispatch,
+        events, view, dispatch, library, preview,
         resource,
         model: (id) => lookup(storage.project.models, id, 'Model'),
         document: (id) => lookup(storage.project.documents, id, 'Document'),

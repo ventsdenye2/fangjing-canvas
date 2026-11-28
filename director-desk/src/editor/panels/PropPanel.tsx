@@ -6,6 +6,7 @@ import {
   InspectorTextField,
 } from "./InspectorControls";
 import { useDirectorStore } from "../store/directorStore";
+import { VoxelInspector } from "./VoxelInspector";
 
 function replaceAxis(tuple: [number, number, number], axis: 0 | 1 | 2, value: number): [number, number, number] {
   return tuple.map((item, index) => (index === axis ? value : item)) as [number, number, number];
@@ -28,6 +29,7 @@ export function PropPanel() {
   const updateObjectTransform = useDirectorStore((state) => state.updateObjectTransform);
   const updateUniformScale = useDirectorStore((state) => state.updateUniformScale);
   const updateObjectColor = useDirectorStore((state) => state.updateObjectColor);
+  const asset = useDirectorStore((state) => state.project.assets.find((entry) => entry.id === prop?.assetRefId));
 
   if (!prop) return null;
 
@@ -126,6 +128,7 @@ export function PropPanel() {
         onColorChange={(value) => updateObjectColor(prop.id, value)}
         onHexChange={(value) => updateObjectColor(prop.id, value)}
       />
+      <VoxelInspector key={prop.id} object={prop} source={asset} />
     </InspectorPanel>
   );
 }

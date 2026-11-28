@@ -42,6 +42,7 @@ export interface ImportedAssetInput {
   assetSource?: DirectorAssetSource;
   projectionMode?: PanoramaProjectionMode;
   hostSourceId?: string;
+  studioAssetIds?: string[];
 }
 
 export interface CameraShotSnapshot {
@@ -111,6 +112,7 @@ export interface DirectorActions {
   updateObjectName: (id: string, name: string) => void;
   updateCrowdLabel: (crowdId: string, label: string) => void;
   updateObjectColor: (id: string, color: string) => void;
+  showOriginalVoxelSource: (id: string, show: boolean) => void;
   updateCrowdColor: (crowdId: string, color: string) => void;
   updateCharacterBodyType: (id: string, bodyType: CharacterBodyType) => void;
   updateUniformScale: (id: string, scale: number) => void;
@@ -143,7 +145,7 @@ export interface DirectorActions {
   pasteClipboardObjects: () => void;
   undo: () => void;
   openScopedScene: (scopeId: string | null | undefined) => Promise<void>;
-  upsertHostModelAsset: (input: { hostSourceId: string; name: string; fileName: string; url: string; addToScene?: boolean }) => void;
+  upsertHostModelAsset: (input: { hostSourceId: string; name: string; fileName: string; url: string; addToScene?: boolean; studioAssetIds?: string[] }) => void;
   replaceProject: (project: DirectorProject) => void;
   saveLatestSnapshot: () => void;
   restoreLatestSnapshot: () => void;
@@ -205,7 +207,7 @@ function getInitialDirectorScenePersistenceScopeId() {
 
   try {
     const params = new URLSearchParams(window.location.search);
-    return normalizeDirectorScenePersistenceScopeId(params.get("instanceId")) || null;
+    return normalizeDirectorScenePersistenceScopeId(params.get("directorId") || params.get("instanceId")) || null;
   } catch {
     return null;
   }
@@ -953,6 +955,7 @@ function pasteClipboardEntries(state: DirectorRuntimeState): DirectorRuntimeStat
           : entry.object.name,
       crowdId: entry.object.crowdId ? getPastedCrowdId(entry.object.crowdId) : entry.object.crowdId,
       transform: applyOffsetToTransform(entry.object.transform, offset),
+      ...(entry.object.voxel ? { voxel: { ...entry.object.voxel, instanceId: nextObjectId } } : {}),
     };
 
     nextObjects.push(duplicatedObject);
@@ -1373,6 +1376,12 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
           ),
         },
       })),
+    showOriginalVoxelSource: (id, show) =>
+      commitMutation((state) => ({
+        ...state,
+        project: { ...state.project, objects: updateObjectById(state.project.objects, id, (item) =>
+          item.voxel ? { ...item, voxel: { ...item.voxel, showSource: show } } : item) },
+      })),
     updateObjectColor: (id, color) =>
       commitMutation((state) => ({
         ...state,
@@ -1495,6 +1504,7 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
           assetSource: input.kind === "panorama" ? undefined : (input.assetSource ?? "local"),
           projectionMode: input.projectionMode,
           ...(input.hostSourceId ? { hostSourceId: input.hostSourceId } : {}),
+          ...(input.studioAssetIds ? { studioAssetIds: input.studioAssetIds } : {}),
         } satisfies DirectorAssetRef;
 
         if (input.kind === "panorama") {
@@ -2027,12 +2037,14 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
         const existing = state.project.assets.find((item) => item.sourceType === "model" && item.hostSourceId === input.hostSourceId);
         // Blob URLs from the canvas only live for one page session, so a re-sent model refreshes the URL in place.
         if (existing) {
+          if (existing.url === input.url && existing.fileName === input.fileName && existing.name === input.name &&
+            (!input.studioAssetIds || JSON.stringify(existing.studioAssetIds) === JSON.stringify(input.studioAssetIds))) return state;
           return {
             ...state,
             project: {
               ...state.project,
               assets: state.project.assets.map((item) =>
-                item.id === existing.id ? { ...item, url: input.url, fileName: input.fileName, name: input.name } : item
+                item.id === existing.id ? { ...item, url: input.url, fileName: input.fileName, name: input.name, studioAssetIds: input.studioAssetIds ?? item.studioAssetIds } : item
               ),
             },
           };
@@ -2052,6 +2064,7 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
           url: input.url,
           assetSource: "host",
           hostSourceId: input.hostSourceId,
+          ...(input.studioAssetIds ? { studioAssetIds: input.studioAssetIds } : {}),
         } satisfies DirectorAssetRef;
         if (input.addToScene === false) {
           return {

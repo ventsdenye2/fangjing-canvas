@@ -1,11 +1,12 @@
 import { Html, Line, TransformControls, type TransformControlsProps } from "@react-three/drei";
 import { useLoader, type ThreeEvent } from "@react-three/fiber";
-import { Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Box3, Matrix4, Quaternion, Vector3, type Group, type Object3D } from "three";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Box3, LoadingManager, Matrix4, Quaternion, Vector3, type Group, type Object3D } from "three";
 import type { TransformControls as TransformControlsImpl } from "three-stdlib";
 import { FBXLoader } from "three/examples/jsm/loaders/FBXLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
 import type {
   DirectorAssetRef,
   DirectorCameraShot,
@@ -22,6 +23,8 @@ import { VIEWPORT_OBJECT_LABEL_VERTICAL_GAP } from "../schema/viewportLabels";
 import type { TransformMode } from "../store/directorStore";
 import { useDirectorStore } from "../store/directorStore";
 import { CharacterModel } from "../runtime/CharacterModel";
+import { VoxelSceneModel } from "../runtime/VoxelSceneModel";
+import { useVoxelStudio } from "../io/voxelStudio";
 import { getGroundedLabelY } from "../runtime/mannequin/bodyTypes";
 import { getUE4GroundedLabelY } from "../runtime/ue4Mannequin/ue4MannequinRig";
 import { getEffectiveGroundOpacity } from "./panoramaMath";
@@ -370,6 +373,34 @@ function ObjModel({ url }: { url: string }) {
   return <NormalizedImportedObject object={object} />;
 }
 
+function TexturedObjModel({ url, companionIds }: { url: string; companionIds: string[] }) {
+  const assets = useVoxelStudio(state => state.summary?.project.assets);
+  const [object, setObject] = useState<Object3D>();
+  const files = assets?.filter(asset => companionIds.includes(asset.id)) ?? [];
+  const companionKey = files.map(asset => asset.id + ":" + asset.url).join(",");
+  useEffect(() => {
+    const materials = files.filter(asset => /\.mtl$/i.test(asset.name));
+    if (!materials.length) return;
+    let active = true;
+    async function loadSource() {
+      const text = await (await fetch(url)).text();
+      const reference = /^mtllib\s+(.+)$/im.exec(text)?.[1].trim().replace(/\\/g, "/").split("/").pop()?.toLowerCase();
+      const mtl = materials.find(asset => asset.name.toLowerCase() === reference) ?? materials[0];
+      const normalized = (value: string) => value.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
+      const manager = new LoadingManager();
+      manager.setURLModifier(value => files.find(asset => normalized(asset.relativePath || asset.name) === normalized(value))?.url
+        ?? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=");
+      const source = await (await fetch(mtl.url)).text();
+      const textures = new MTLLoader(manager).parse(source, "");
+      textures.preload();
+      return new OBJLoader(manager).setMaterials(textures).parse(text);
+    }
+    void loadSource().then(result => { if (active) setObject(result); }).catch(() => {});
+    return () => { active = false; };
+  }, [companionKey, url]);
+  return object ? <NormalizedImportedObject object={object} /> : <ObjModel url={url} />;
+}
+
 function GltfModel({ url }: { url: string }) {
   const gltf = useLoader(GLTFLoader, url);
 
@@ -379,13 +410,17 @@ function GltfModel({ url }: { url: string }) {
 function ImportedModel({
   fileName,
   url,
+  companionIds,
 }: {
   fileName: string;
   url: string;
+  companionIds?: string[];
 }) {
   if (!url) return null;
   if (/\.fbx$/i.test(fileName)) return <FbxModel url={url} />;
-  if (/\.obj$/i.test(fileName)) return <ObjModel url={url} />;
+  if (/\.obj$/i.test(fileName)) return companionIds && companionIds.length > 1
+    ? <TexturedObjModel url={url} companionIds={companionIds} />
+    : <ObjModel url={url} />;
   if (/\.(glb|gltf)$/i.test(fileName)) return <GltfModel url={url} />;
   return null;
 }
@@ -527,9 +562,11 @@ function ObjectSceneNode({
         onSelect?.(item);
       }}
     >
-      {isImportedModel && asset ? (
+      {item.voxel && !(item.voxel.showSource && isImportedModel && asset) ? (
+        <VoxelSceneModel object={item} normalize={getImportedModelNormalization} />
+      ) : isImportedModel && asset ? (
         <Suspense fallback={null}>
-          <ImportedModel fileName={asset.fileName} url={asset.url} />
+          <ImportedModel fileName={asset.fileName} url={asset.url} companionIds={asset.studioAssetIds} />
         </Suspense>
       ) : item.kind === "character" ? (
         <>
@@ -767,6 +804,7 @@ export function SceneRoot() {
   const selectedObjectId = useDirectorStore((state) => state.selectedObjectId);
   const selectedCrowdId = useDirectorStore((state) => state.selectedCrowdId);
   const transformMode = useDirectorStore((state) => state.transformMode);
+  const voxelBrush = useVoxelStudio((state) => state.brush);
   const selectObject = useDirectorStore((state) => state.selectObject);
   const selectCrowd = useDirectorStore((state) => state.selectCrowd);
   const panoramaAsset = assets.find((item) => item.id === panoramaAssetId);
@@ -832,7 +870,7 @@ export function SceneRoot() {
               selected={item.crowdId ? false : item.id === selectedObjectId}
               showLabels={scene.showLabels}
               transformMode={transformMode}
-              transformable={!item.locked}
+              transformable={!item.locked && !(item.voxel && voxelBrush)}
               translationSnap={translationSnap}
               onSelect={handleObjectSelect}
             />

@@ -10,9 +10,11 @@ import {
 import {
   Box,
   Boxes,
+  Brush,
   Camera,
   ChevronRight,
   Expand,
+  Eraser,
   Grid2X2,
   Grid3X3,
   Image,
@@ -29,7 +31,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { requestViewportCapture } from "../io/captureBridge";
-import { getHostCanvasAssets, subscribeHostCanvasAssets, type HostCanvasAsset } from "../io/hostBridge";
+import { getHostCanvasAssets, importHostModel, subscribeHostCanvasAssets, type HostCanvasAsset } from "../io/hostBridge";
+import { attachVoxelModel, importVoxelSources, notifyVoxelError, refreshVoxelStudio, useVoxelStudio } from "../io/voxelStudio";
 import { readLocalModelFile } from "../loaders/localModelImport";
 import { readPanoramaFile } from "../loaders/panoramaImport";
 import {
@@ -123,7 +126,6 @@ export function ViewportToolbar({
   const [canvasAssets, setCanvasAssets] = useState<HostCanvasAsset[]>(() => getHostCanvasAssets());
   const addImportedAsset = useDirectorStore((state) => state.addImportedAsset);
   const addObjectFromAsset = useDirectorStore((state) => state.addObjectFromAsset);
-  const upsertHostModelAsset = useDirectorStore((state) => state.upsertHostModelAsset);
   const removeImportedAsset = useDirectorStore((state) => state.removeImportedAsset);
   const assets = useDirectorStore((state) => state.project.assets);
   const addPresetCharacter = useDirectorStore((state) => state.addPresetCharacter);
@@ -134,6 +136,10 @@ export function ViewportToolbar({
   const activeCameraId = useDirectorStore((state) => state.project.activeCameraId);
   const viewMode = useDirectorStore((state) => state.viewMode);
   const transformMode = useDirectorStore((state) => state.transformMode);
+  const studioId = useVoxelStudio((state) => state.directorId);
+  const voxelBrush = useVoxelStudio((state) => state.brush);
+  const studioModels = useVoxelStudio((state) => state.summary?.project.models);
+  const selectedVoxel = useDirectorStore((state) => state.project.objects.find((object) => object.id === state.selectedObjectId && object.voxel && !object.voxel.showSource && !object.locked));
   const viewportAspectRatio = useDirectorStore((state) => state.viewportAspectRatio);
   const setViewMode = useDirectorStore((state) => state.setViewMode);
   const setTransformMode = useDirectorStore((state) => state.setTransformMode);
@@ -141,6 +147,9 @@ export function ViewportToolbar({
   const toggleViewportPanelsCollapsed = useDirectorStore((state) => state.toggleViewportPanelsCollapsed);
 
   useEffect(() => subscribeHostCanvasAssets(setCanvasAssets), []);
+  useEffect(() => {
+    if (!selectedVoxel) useVoxelStudio.setState({ brush: null });
+  }, [selectedVoxel]);
 
   useEffect(() => {
     if (!characterMenuOpen && !crowdPanelOpen && !modelLibraryOpen && !aspectRatioPanelOpen) return;
@@ -280,7 +289,25 @@ export function ViewportToolbar({
     if (!files.length) return;
 
     try {
+      if (studioId) {
+        const primaries = files.filter(file => /\.(obj|glb|vxlproj)$/i.test(file.name));
+        const companions = files.filter(file => !/\.(fbx|obj|glb|gltf|vxlproj)$/i.test(file.name));
+        if (companions.length && primaries.length !== 1) throw new Error("请将每个 OBJ 及其 MTL、贴图作为一组导入");
+        for (const file of primaries) {
+          const { assetIds, modelIds } = await importVoxelSources([file, ...companions]);
+          if (modelIds.length) {
+            if (addToScene) await attachVoxelModel(modelIds[0], { name: file.name.replace(/\.vxlproj$/i, "") });
+          } else {
+            addImportedAsset({
+              kind: "prop", name: file.name.replace(/\.(obj|glb)$/i, ""), fileName: file.name,
+              url: "/api/resources/" + encodeURIComponent(assetIds[0]), studioAssetIds: assetIds, addToScene, assetSource: "local",
+            });
+          }
+        }
+        void refreshVoxelStudio().catch(notifyVoxelError);
+      }
       for (const file of files) {
+        if (studioId && !/\.(fbx|gltf)$/i.test(file.name)) continue;
         const result = await readLocalModelFile(file);
         addImportedAsset({
           kind: "prop",
@@ -289,8 +316,8 @@ export function ViewportToolbar({
           assetSource: "local",
         });
       }
-    } catch {
-      // The toolbar keeps file actions quiet; detailed import feedback lives in the side panel.
+    } catch (error) {
+      if (studioId) notifyVoxelError(error);
     } finally {
       input.value = "";
     }
@@ -331,6 +358,7 @@ export function ViewportToolbar({
   }
 
   function selectTransformMode(mode: TransformMode) {
+    useVoxelStudio.setState({ brush: null });
     setTransformMode(mode);
   }
 
@@ -407,12 +435,7 @@ export function ViewportToolbar({
         projectionMode: "backdrop",
       });
     } else {
-      upsertHostModelAsset({
-        hostSourceId: item.sourceNodeId,
-        name: item.name,
-        fileName: item.fileName,
-        url: item.url,
-      });
+      void importHostModel(item).catch(notifyVoxelError);
     }
     setModelLibraryOpen(false);
   }
@@ -454,6 +477,10 @@ export function ViewportToolbar({
           url: asset.url,
         }) satisfies ModelLibraryItem
     );
+  for (const model of studioModels ?? []) {
+    if (!model.instanceId) myModelLibraryItems.push({ categoryId: "my-models", id: "voxel:" + model.id,
+      fileName: model.name + ".vxlproj", name: model.name + "（体素）", url: "" });
+  }
 
   function addCameraFromViewport() {
     const snapshot = getViewportCameraSnapshot?.();
@@ -496,7 +523,7 @@ export function ViewportToolbar({
 
   function renderActionButton(action: ToolbarAction) {
     const Icon = action.icon;
-    const active = action.mode ? transformMode === action.mode : false;
+    const active = action.mode ? transformMode === action.mode && !voxelBrush : false;
 
     return (
       <button
@@ -538,6 +565,14 @@ export function ViewportToolbar({
     <>
       <div className="viewport-toolbar" role="group" aria-label="3D视口快捷工具" ref={setToolbarElement}>
         {actions.slice(0, 3).map(renderActionButton)}
+        {selectedVoxel ? ([
+          ["paint", "刷色", Brush], ["add", "添加体素", Plus], ["delete", "删除体素", Eraser],
+        ] as const).map(([mode, label, Icon]) => (
+          <button key={mode} aria-label={label} aria-pressed={voxelBrush === mode} className={`ui-icon-button viewport-toolbar-button${voxelBrush === mode ? " is-active" : ""}`} type="button"
+            onClick={() => useVoxelStudio.setState({ brush: voxelBrush === mode ? null : mode, error: "" })}>
+            <Icon aria-hidden="true" size={17} strokeWidth={1.9} /><span className="viewport-toolbar-label">{label}</span>
+          </button>
+        )) : null}
         <div className="viewport-toolbar-menu-wrap">
           <button
             aria-expanded={characterMenuOpen}
@@ -794,7 +829,8 @@ export function ViewportToolbar({
                       className="model-library-card"
                       type="button"
                       onClick={() => {
-                        addObjectFromAsset(item.id);
+                        if (item.id.startsWith("voxel:")) void attachVoxelModel(item.id.slice(6)).catch(notifyVoxelError);
+                        else addObjectFromAsset(item.id);
                         setModelLibraryOpen(false);
                       }}
                     >
@@ -813,7 +849,7 @@ export function ViewportToolbar({
                       </span>
                       <span className="model-library-name">{item.name}</span>
                     </button>
-                    <button
+                    {!item.id.startsWith("voxel:") ? <button
                       aria-label={`删除模型 ${item.name}`}
                       className="model-library-card-delete"
                       type="button"
@@ -822,7 +858,7 @@ export function ViewportToolbar({
                       }}
                     >
                       <Trash2 aria-hidden="true" size={14} strokeWidth={1.9} />
-                    </button>
+                    </button> : null}
                   </div>
                 ) : (
                   <button
@@ -918,7 +954,8 @@ export function ViewportToolbar({
         className="hidden-file-input"
         data-testid="scene-local-model-input"
         tabIndex={-1}
-        accept=".fbx,.obj,.glb,.gltf"
+        accept={studioId ? ".fbx,.obj,.glb,.gltf,.vxlproj,.mtl,.png,.jpg,.jpeg,.webp,.avif,.bin" : ".fbx,.obj,.glb,.gltf"}
+        multiple={Boolean(studioId)}
         type="file"
         onChange={(event) => void handleLocalModelChange(event, true)}
       />
@@ -928,7 +965,7 @@ export function ViewportToolbar({
         className="hidden-file-input"
         data-testid="library-local-model-input"
         tabIndex={-1}
-        accept=".fbx,.obj,.glb,.gltf"
+        accept={studioId ? ".fbx,.obj,.glb,.gltf,.vxlproj,.mtl,.png,.jpg,.jpeg,.webp,.avif,.bin" : ".fbx,.obj,.glb,.gltf"}
         multiple
         type="file"
         onChange={(event) => void handleLocalModelChange(event, false)}

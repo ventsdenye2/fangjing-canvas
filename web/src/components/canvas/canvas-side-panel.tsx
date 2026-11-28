@@ -13,6 +13,9 @@ import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dia
 import { fetchSourcePrompts, type Prompt } from "@/services/api/prompts";
 import { uploadMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
+import { importFangjingFiles } from "@/services/api/fangjing";
+import { browserAssetIdentity, useProjectLibrary } from "@/services/api/project-library";
+import { ProjectLibraryPanel } from "./project-library-panel";
 import { useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { useGenerationHistoryStore, type GenerationHistoryKind, type GenerationHistoryRecord } from "@/stores/canvas/use-generation-history-store";
 import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
@@ -318,6 +321,8 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
     const { message } = App.useApp();
     const { t } = useTranslation();
     const assets = useAssetStore((state) => state.assets);
+    const library = useProjectLibrary((state) => state.items);
+    const libraryOnline = useProjectLibrary((state) => state.online);
     const addAsset = useAssetStore((state) => state.addAsset);
     const removeAsset = useAssetStore((state) => state.removeAsset);
     const [keyword, setKeyword] = useState("");
@@ -326,12 +331,14 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
     const [uploading, setUploading] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    const allTags = useMemo(() => Array.from(new Set(assets.flatMap((asset) => asset.tags || []))).slice(0, 20), [assets]);
+    const importedIds = useMemo(() => new Set(library.flatMap((entry) => entry.metadata?.identities || [])), [library]);
+    const allTags = useMemo(() => Array.from(new Set([...assets.flatMap((asset) => asset.tags || []), ...library.flatMap((item) => item.metadata?.tags || [])])).slice(0, 20), [assets, library]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return assets.filter((asset) => (tagFilter === "all" || (asset.tags || []).includes(tagFilter)) && (!query || [asset.title, ...(asset.tags || [])].join(" ").toLowerCase().includes(query)));
-    }, [assets, keyword, tagFilter]);
+        return assets.filter((asset) => !importedIds.has(browserAssetIdentity(asset.id)) && (tagFilter === "all" || (asset.tags || []).includes(tagFilter)) && (!query || [asset.title, ...(asset.tags || [])].join(" ").toLowerCase().includes(query)));
+    }, [assets, importedIds, keyword, tagFilter]);
+    const shared = library.filter((item) => (tagFilter === "all" || item.metadata?.tags?.includes(tagFilter)) && [item.name, ...(item.metadata?.tags || [])].join(" ").toLowerCase().includes(keyword.trim().toLowerCase()));
 
     const groups = useMemo(() => ASSET_GROUPS.map((group) => ({ ...group, items: filtered.filter((asset) => asset.kind === group.kind) })).filter((group) => group.items.length > 0), [filtered]);
 
@@ -342,6 +349,11 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
         const hide = message.loading(t("canvas.sidePanel.addingAssets"), 0);
         let added = 0;
         try {
+            if (libraryOnline) {
+                await importFangjingFiles(files);
+                message.success(t("canvas.sidePanel.addedAssets", { count: files.length }));
+                return;
+            }
             for (const file of files) {
                 if (file.type.startsWith("image/")) {
                     const image = await uploadImage(file);
@@ -379,7 +391,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                     <Plus className="size-3.5" />
                     {t("canvas.sidePanel.add")}
                 </button>
-                <input ref={fileInputRef} type="file" accept="image/*,video/*" multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
+                <input ref={fileInputRef} type="file" accept={libraryOnline ? undefined : "image/*,video/*"} multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
             </div>
             {allTags.length ? (
                 <div className="flex flex-wrap gap-1.5 px-3 pb-2">
@@ -394,6 +406,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                 </div>
             ) : null}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+                <ProjectLibraryPanel items={shared} onInsert={(item) => onInsert({ kind: "library", item })} />
                 {groups.length ? (
                     <div className="space-y-1">
                         {groups.map((group) => {
@@ -421,9 +434,9 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                             );
                         })}
                     </div>
-                ) : (
+                ) : !shared.length ? (
                     <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("canvas.sidePanel.noAssets")} className="pt-16" />
-                )}
+                ) : null}
             </div>
         </div>
     );

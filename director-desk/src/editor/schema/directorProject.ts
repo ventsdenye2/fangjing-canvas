@@ -61,6 +61,16 @@ export interface DirectorAssetRef {
   projectionMode?: PanoramaProjectionMode;
   // Canvas node id for models pushed in by the host canvas.
   hostSourceId?: string;
+  studioAssetIds?: string[];
+}
+
+export interface DirectorVoxelLink {
+  modelId: string;
+  sceneId: string;
+  instanceId: string;
+  sourceAssetIds?: string[];
+  showSource?: boolean;
+  normalization?: { position: [number, number, number]; scale: number };
 }
 
 export interface DirectorObject {
@@ -78,6 +88,7 @@ export interface DirectorObject {
   crowdLabel?: string;
   linkedCameraId?: string | null;
   characterRig?: CharacterRigState;
+  voxel?: DirectorVoxelLink;
 }
 
 export interface DirectorCameraCapture {
