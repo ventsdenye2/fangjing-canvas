@@ -7,7 +7,7 @@ import {crc32,deflateSync} from 'node:zlib';
 import {base,ensureService,request} from './client.mjs';
 import {actionTypes} from './server/actions.mjs';
 
-const mcp=new McpServer({name:'fangjing-canvas',version:'1.1.0'}, {instructions:'Open the canvas for the user. Consult existing project documents for context, then use document.save to maintain a concise private project summary of confirmed creative decisions, asset roles and unfinished work. Do this autonomously after meaningful changes. Never store credentials in documents. Generated and imported assets belong to the shared library. Place a new canvas node only when requested. For scene and voxel editing use the director on the same canvas.'});
+const mcp=new McpServer({name:'fangjing-canvas',version:'1.1.1'}, {instructions:'Open the canvas for the user. Consult existing project documents for context, then use document.save to maintain a concise private project summary of confirmed creative decisions, asset roles and unfinished work. Do this autonomously after meaningful changes. Never store credentials in documents. Generated and imported assets belong to the shared library. Place a new canvas node only when requested. For scene and voxel editing use the director on the same canvas.'});
 const json=(data)=>({content:[{type:'text',text:JSON.stringify(data,(key,v)=>key==='cells'?{count:Object.keys(v).length}:v)}]});
 function register(name,description,schema,fn){mcp.registerTool(name,{description,inputSchema:schema},async(args)=>{await ensureService();return fn(args);});}
 const write=async a=>{const r=await request('/api/actions',a);return json({revision:r.state?.revision,result:r.result});};

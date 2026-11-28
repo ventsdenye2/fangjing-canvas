@@ -5,9 +5,10 @@ import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { fjAction, fjRequest } from "./fangjing";
+import type { Model3dTaskKind } from "./model3d-ops";
 
 export type LibraryKind = "image" | "video" | "audio" | "text" | "model3d" | "voxel" | "file" | "director";
-export type LibraryItem = { id: string; kind: LibraryKind; name: string; url?: string; mime?: string; size?: number; resourceId?: string; modelId?: string; metadata?: { identities?: string[]; tags?: string[]; fangjingDirectorId?: string; width?: number; height?: number } };
+export type LibraryItem = { id: string; kind: LibraryKind; name: string; url?: string; mime?: string; size?: number; resourceId?: string; modelId?: string; metadata?: { identities?: string[]; tags?: string[]; fangjingDirectorId?: string; width?: number; height?: number; taskId?: string; model3dTaskKind?: Model3dTaskKind; rigType?: string } };
 type LibrarySnapshot = { revision: number; items: LibraryItem[] };
 
 export const useProjectLibrary = create<{ items: LibraryItem[]; online: boolean }>(() => ({ items: [], online: false }));
@@ -108,7 +109,12 @@ export function startProjectLibrary() {
             const source = isText && metadata.status === "success" && metadata.generationMode === "text" ? metadata.content : !isText ? metadata.content : undefined;
             const identity = nodeIdentity(boardId, node.id, "content", metadata.storageKey, source);
             if (identity) {
-                const id = await ensure(identity, () => isText ? Promise.resolve(new Blob([source ?? ""], { type: "text/plain" })) : storedBlob(mediaKind, metadata.storageKey, source, metadata.mimeType), node.title || node.id, { width: metadata.naturalWidth, height: metadata.naturalHeight });
+                const id = await ensure(identity, () => isText ? Promise.resolve(new Blob([source ?? ""], { type: "text/plain" })) : storedBlob(mediaKind, metadata.storageKey, source, metadata.mimeType), node.title || node.id, {
+                    width: metadata.naturalWidth, height: metadata.naturalHeight,
+                    ...(mediaKind === "model3d" && metadata.model3dSourceTaskId ? {
+                        taskId: metadata.model3dSourceTaskId, model3dTaskKind: metadata.model3dTaskKind, rigType: metadata.model3dRigType,
+                    } : {}),
+                });
                 if (id) { next.resourceId = id; if (!isText) next.content = `/api/resources/${id}`; }
             }
         }

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { actionTypes, fail, lookup, reduceProject, required } from './actions.mjs';
 import { composeScene } from '../scene-operations.mjs';
+import { prepareTripoAnimation } from '../tripo.mjs';
 import { bambuLink, sendBlenderAssets } from './native-assets.mjs';
 
 const timestamp = () => new Date().toISOString();
@@ -59,11 +60,17 @@ function attachGeneratedAsset(project, input, kind, asset, text) {
     const from = board.nodes.find(({ id }) => id === input.nodeId);
     if (!from) return null;
     const metadata = { ...from.metadata, generatedAssetIds: [...new Set([...(from.metadata?.generatedAssetIds ?? []), asset.id])] };
-    if (from.type === kind) {
+    if (input.operation === 'animations/rig-check') {
+        const { riggable, rigType, taskId } = asset.metadata;
+        metadata.tripoRigCheck = { riggable, rigType, taskId };
+    } else if (from.type === kind) {
         Object.assign(metadata, {
             content: text ?? asset.url, storageKey: undefined, mimeType: asset.mime, bytes: asset.size,
-            status: 'success', generationMode: kind, resourceId: asset.id, prompt: input.prompt,
+            status: 'success', generationMode: kind, resourceId: asset.id,
+            ...(input.prompt !== undefined && { prompt: input.prompt }),
             ...asset.metadata?.taskId && { model3dSourceTaskId: asset.metadata.taskId },
+            ...asset.metadata?.model3dTaskKind && { model3dTaskKind: asset.metadata.model3dTaskKind },
+            ...asset.metadata?.rigType && { model3dRigType: asset.metadata.rigType },
         });
     }
     reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...from, metadata } });
@@ -314,12 +321,16 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                 const nodeIds = changeProject(draft, (project) => resources.map((resource, index) => {
                     const output = outputs[index];
                     const asset = addAsset(project, resource, output.metadata);
-                    const nodeType = kind === 'tripo' ? 'model3d' : input.kind;
+                    const modelArtifact = !output.metadata?.model3dTaskKind || ['model/gltf-binary', 'application/x-fbx'].includes(output.mime);
+                    const nodeType = kind === 'tripo' ? (modelArtifact ? 'model3d' : 'file') : input.kind;
                     const text = nodeType === 'text' ? Buffer.from(output.bytes).toString('utf8') : undefined;
                     return attachGeneratedAsset(project, input, nodeType, asset, text);
                 }).filter(Boolean));
                 const assetIds = resources.map(({ id }) => id);
-                Object.assign(job, { status: 'succeeded', progress: 1, assetIds, nodeIds, result: { assetIds, nodeIds } });
+                const resultMetadata = input.operation === 'animations/rig-check'
+                    ? { riggable: outputs[0].metadata.riggable, rigType: outputs[0].metadata.rigType }
+                    : {};
+                Object.assign(job, { status: 'succeeded', progress: 1, assetIds, nodeIds, result: { assetIds, nodeIds, ...resultMetadata } });
             });
         } catch (error) {
             await jobUpdate(id, (job) => Object.assign(job, { status: 'failed', error: error.message || String(error) }));
@@ -449,8 +460,9 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                             : Object.entries(views ?? {});
                         const ids = [...assetIds, assetId, ...entries.map(([, id]) => id)].filter(Boolean);
                         if (entries.length && (assetIds.length || assetId)) fail('Provide reference views or asset IDs separately');
-                        ids.forEach((id) => lookup(draft.project.assets, id, 'Reference asset'));
-                        if (!ids.length && (typeof prompt !== 'string' || !prompt.trim())) fail('Expected prompt or reference asset');
+                        const files = ids.map((id) => lookup(draft.project.assets, id, 'Reference asset'));
+                        const animation = prepareTripoAnimation(options, files);
+                        if (!animation && !ids.length && (typeof prompt !== 'string' || !prompt.trim())) fail('Expected prompt or reference asset');
                         const directions = entries.length ? entries.map(([view]) => view) : views;
                         return enqueue(draft, 'tripo', { ...options, prompt, assetId, views: directions, assetIds: ids }, { requestId });
                     }

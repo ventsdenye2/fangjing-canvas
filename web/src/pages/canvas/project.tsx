@@ -126,6 +126,7 @@ import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-mana
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { fjAction, fjRequest, importFangjingFiles, type TripoSettings } from "@/services/api/fangjing";
+import { resolveStudioAnimationInput, runStudioAnimation } from "@/services/api/model3d-studio";
 import { FangjingTripoSettings } from "@/components/canvas/fangjing-tripo-settings";
 import { useFangjingHost } from "@/hooks/use-fangjing-host";
 import { useFangjingBoardSync } from "./fangjing-board-sync";
@@ -764,14 +765,30 @@ function InfiniteCanvasPage() {
      * produces a new 3D node to the right, wired from the source.
      */
     const runModel3dOperation = useCallback(
-        async (sourceNode: CanvasNodeData, op: Model3dOpId, params: Model3dOpParams, retryNodeId?: string) => {
+        async function performModel3dOperation(sourceNode: CanvasNodeData, op: Model3dOpId, params: Model3dOpParams, retryNodeId?: string) {
+            const studioAnimation = studioHost && (op === "rig" || op === "retarget") ? op : undefined;
             const generationConfig = nodeGenerationConfig(sourceNode, "model3d");
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+            if (!studioAnimation && !isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
                 return;
             }
+            const retryMetadata = retryNodeId ? nodesRef.current.find(({ id }) => id === retryNodeId)?.metadata : undefined;
+            const studioJobId = retryMetadata?.model3dStudioJobId;
+            const retryStudioJob = Boolean(retryNodeId && retryMetadata?.status !== NODE_STATUS_LOADING);
+            if (studioAnimation && !studioJobId) {
+                try {
+                    if (!(await fjRequest<TripoSettings>("/api/tripo/settings")).configured) {
+                        pendingTripo.current = () => performModel3dOperation(sourceNode, op, params, retryNodeId);
+                        setTripoSettingsOpen(true);
+                        return;
+                    }
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "无法读取本地 Tripo 设置");
+                    return;
+                }
+            }
 
-            const writesBack = model3dOpDefinition(op).writesBack;
+            const writesBack = Boolean(studioAnimation) || model3dOpDefinition(op).writesBack;
             const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Model3d];
             const targetId = retryNodeId || (writesBack ? sourceNode.id : nanoid());
             if (generationRequestsRef.current.has(targetId)) return;
@@ -798,6 +815,46 @@ function InfiniteCanvasPage() {
             const history = trackGeneration({ nodeId: targetId, kind: "model3dOp", title: model3dOpLabel(op), model: generationConfig.model, op });
             setRunningNodeId(targetId);
             try {
+                if (studioAnimation) {
+                    const signal = controller.signal;
+                    const checkJobId = retryMetadata?.model3dStudioStage === "rig-check" ? studioJobId : undefined;
+                    const operationJobId = checkJobId ? undefined : studioJobId;
+                    const updateStudioJob = (id: string, stage: "rig-check" | "operation") => setNodes((nodes) => nodes.map((node) => node.id === targetId
+                        ? { ...node, metadata: { ...node.metadata, model3dStudioJobId: id, model3dStudioStage: stage } } : node));
+                    const input = operationJobId ? undefined : await resolveStudioAnimationInput(sourceNode, studioAnimation, signal);
+                    if (studioAnimation === "rig" && input) {
+                        if ("assetId" in input && !sourceNode.metadata?.resourceId) {
+                            setNodes((nodes) => nodes.map((node) => node.id === sourceNode.id
+                                ? { ...node, metadata: { ...node.metadata, resourceId: input.assetId } } : node));
+                        }
+                        const { job } = await runStudioAnimation("rig-check", input, {}, {
+                            signal, recoverJobId: checkJobId, retryFailed: retryStudioJob, onJob: (id) => updateStudioJob(id, "rig-check"),
+                        });
+                        if (typeof job.result?.riggable !== "boolean") throw new Error("Tripo 未返回骨骼检测结果。");
+                        const rigCheck = { riggable: job.result.riggable, rigType: job.result.rigType ?? "", taskId: job.taskId };
+                        setNodes((nodes) => nodes.map((node) => node.id === sourceNode.id
+                            ? { ...node, metadata: { ...node.metadata, tripoRigCheck: rigCheck } } : node));
+                        if (!rigCheck.riggable) throw new Error(t("canvas.model3dOps.notRiggable", { type: rigCheck.rigType || "unknown" }));
+                    }
+                    const { asset, job } = await runStudioAnimation(studioAnimation, input, params, {
+                        signal, recoverJobId: operationJobId, retryFailed: retryStudioJob,
+                        onJob: (id) => updateStudioJob(id, "operation"),
+                        onTask: history.task,
+                    });
+                    if (!asset) throw new Error("Tripo 未返回可用的模型。");
+                    signal.throwIfAborted();
+                    const mime = /\.fbx$/i.test(asset.name) && !/fbx/i.test(asset.mime) ? "application/x-fbx" : asset.mime;
+                    const taskId = asset.metadata?.taskId ?? job.taskId;
+                    const rigType = studioAnimation === "rig" ? asset.metadata?.rigType ?? String(params.rigType) : sourceNode.metadata?.model3dRigType;
+                    if (taskId) history.task(taskId);
+                    setNodes((nodes) => nodes.map((node) => node.id === targetId ? {
+                        ...node, metadata: { ...node.metadata, content: asset.url ?? `/api/resources/${asset.id}`, status: NODE_STATUS_SUCCESS,
+                            mimeType: mime, bytes: asset.size, resourceId: asset.id, model3dStudioJobId: undefined, model3dStudioStage: undefined, model3dTaskId: undefined,
+                            model3dSourceTaskId: taskId, model3dTaskKind: studioAnimation, model3dRigType: rigType },
+                    } : node));
+                    history.done({ mimeType: mime });
+                    return;
+                }
                 const source = { taskId: sourceNode.metadata?.model3dSourceTaskId, storageKey: sourceNode.metadata?.storageKey, mimeType: sourceNode.metadata?.mimeType };
                 // Rigging is billed, so the free rig-check runs first and stops a model Tripo cannot rig.
                 if (op === "rig" && !existingTaskId) {
@@ -923,13 +980,15 @@ function InfiniteCanvasPage() {
                 setRunningNodeId((current) => (current === targetId ? null : current));
             }
         },
-        [createModel3dPartNodes, finishGenerationRequest, isAiConfigReady, message, nodeGenerationConfig, openConfigDialog, startGenerationRequest, t, trackGeneration],
+        [createModel3dPartNodes, finishGenerationRequest, isAiConfigReady, message, nodeGenerationConfig, openConfigDialog, startGenerationRequest, studioHost, t, trackGeneration],
     );
 
     const stopGenerationByRunningId = useCallback((runningId: string) => {
         const affectedNodeIds = new Set<string>();
         generationRequestsRef.current.forEach((request) => {
             if (request.runningNodeId !== runningId) return;
+            const studioJobId = nodesRef.current.find(({ id }) => id === request.targetNodeId)?.metadata?.model3dStudioJobId;
+            if (studioJobId) void fjAction("job.cancel", { jobId: studioJobId }).catch(() => undefined);
             request.controller.abort();
             generationRequestsRef.current.delete(request.targetNodeId);
             affectedNodeIds.add(request.targetNodeId);
@@ -1011,9 +1070,9 @@ function InfiniteCanvasPage() {
         if (!projectLoaded) return;
         nodesRef.current.filter(hasResumableVideoTask).forEach((node) => void pollVideoNodeTask(node, true));
         nodesRef.current.filter(hasResumableModel3dTask).forEach((node) => void pollModel3dNodeTask(node, true));
-        nodesRef.current.filter((node) => Boolean(node.metadata?.model3dTaskId && node.metadata?.model3dOpKind)).forEach((node) => {
+        nodesRef.current.filter((node) => Boolean((node.metadata?.model3dTaskId || (studioHost && node.metadata?.status === NODE_STATUS_LOADING && node.metadata.model3dStudioJobId)) && node.metadata?.model3dOpKind)).forEach((node) => {
             const sourceId = connectionsRef.current.find((connection) => connection.toNodeId === node.id)?.fromNodeId;
-            const sourceNode = sourceId ? nodesRef.current.find((item) => item.id === sourceId) : undefined;
+            const sourceNode = node.metadata?.model3dStudioJobId ? node : nodesRef.current.find((item) => item.id === sourceId);
             const op = node.metadata?.model3dOpKind as Model3dOpId | undefined;
             const rawParams = node.metadata?.model3dOpParams;
             if (sourceNode && op && rawParams) {
@@ -4428,6 +4487,9 @@ function InfiniteCanvasPage() {
                             naturalWidth: item.metadata?.width, naturalHeight: item.metadata?.height,
                             fangjingModelId: item.kind === "voxel" ? item.modelId : undefined,
                             fangjingDirectorId: item.kind === "director" ? item.metadata?.fangjingDirectorId : undefined,
+                            ...(item.kind === "model3d" && item.metadata?.taskId ? {
+                                model3dSourceTaskId: item.metadata.taskId, model3dTaskKind: item.metadata.model3dTaskKind, model3dRigType: item.metadata.rigType,
+                            } : {}),
                         },
                     };
                     setNodes((previous) => [...previous, node]);
@@ -4511,7 +4573,8 @@ function InfiniteCanvasPage() {
                     try {
                         const params = JSON.parse(rawParams) as Model3dOpParams;
                         const sourceId = connections.find((connection) => connection.toNodeId === node.id)?.fromNodeId;
-                        const sourceNode = model3dOpDefinition(op).writesBack ? node : sourceId ? nodes.find((item) => item.id === sourceId) : undefined;
+                        const writesBack = model3dOpDefinition(op).writesBack || (studioHost && (op === "rig" || op === "retarget"));
+                        const sourceNode = writesBack ? node : nodes.find((item) => item.id === sourceId);
                         if (sourceNode) {
                             void runModel3dOperation(sourceNode, op, params, node.id);
                             return;

@@ -109,6 +109,9 @@ export type CanvasNodeMetadata = {
     // re-uploading the glb; model3dTaskId is cleared on success, so the id is stored separately here.
     model3dSourceTaskId?: string;
     model3dTaskKind?: Model3dTaskKind;
+    model3dStudioJobId?: string;
+    model3dStudioStage?: "rig-check" | "operation";
+    tripoRigCheck?: { riggable: boolean; rigType: string; taskId?: string };
     // Follow-up operation metadata is saved before the request starts so a failed node can retry the same operation.
     model3dOpKind?: string;
     model3dOpParams?: string;
