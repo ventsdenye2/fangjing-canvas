@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- 方境桌面连接器实机验收包括在 WorkBuddy 和 ChatGPT 桌面安装后调用 `studio_open`，使用自己的 Tripo Key 完成一次真实生成，再在 Dashboard 修改并导出。
+
 The current release needs manual verification in these areas:
 
 - Wallpaper preview node: build `plugins/canvas/wallpaper-preview`, enable the local plugin in the plugin manager and add a "壁纸预览" node. With `npm run preview` running in the wallpaper project it should show `http://localhost:4173/`, clicks should reach the page, dragging the empty part of the top bar should move the node, the camera selector should add `?camera=`, reload should reload, and an unreachable page should tell the user to run `npm run preview`. A connected text node with an http URL should override the address. Verified in headless Chrome against the real wallpaper page (vite preview on 4173): the scene renders, clicking a monitor turns the screens black and a second click restores them, switching to 卧室 sets the iframe src to `?camera=CAM_Bedroom` and changes the view, and dragging the top bar moves the node while the page keeps rendering. Light theme and a real GPU were not checked.

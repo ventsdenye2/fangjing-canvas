@@ -31,6 +31,9 @@ export function CanvasTopBar({
     agentOpen,
     compactAgentStatus,
     onToggleAgent,
+    onDashboard,
+    onVoxelize,
+    syncProblem,
 }: {
     title: string;
     titleDraft: string;
@@ -53,6 +56,9 @@ export function CanvasTopBar({
     agentOpen: boolean;
     compactAgentStatus: { connected: boolean; enabled: boolean; activity: string };
     onToggleAgent: () => void;
+    onDashboard?: () => void;
+    onVoxelize?: () => void;
+    syncProblem?: string;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
     const { t } = useTranslation();
@@ -135,13 +141,15 @@ export function CanvasTopBar({
                             </button>
                         )}
                     </div>
-                    <CompactAgentStatus status={compactAgentStatus} onClick={onToggleAgent} />
+                    {!onDashboard && <CompactAgentStatus status={compactAgentStatus} onClick={onToggleAgent} />}
+                    {syncProblem && <span role="status" className="max-w-48 truncate text-xs opacity-70" title={syncProblem}>{syncProblem}</span>}
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1.5">
                     <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
-                    <Button
+                    {onVoxelize && <Button type="text" onClick={onVoxelize}>体素化所选模型</Button>}
+                    {onDashboard ? <Button type="text" onClick={onDashboard}>方境工作台</Button> : <Button
                         type="text"
                         className="!h-10 !rounded-xl !px-3 !font-medium"
                         style={{ background: agentOpen ? theme.toolbar.activeBg : theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
@@ -149,7 +157,7 @@ export function CanvasTopBar({
                         onClick={onToggleAgent}
                     >
                         Agent
-                    </Button>
+                    </Button>}
                 </div>
             </div>
             <Modal title={t("canvas.shortcuts")} open={shortcutsOpen} onCancel={() => setShortcutsOpen(false)} footer={null} centered>

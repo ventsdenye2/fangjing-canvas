@@ -41,6 +41,7 @@ export interface ImportedAssetInput {
   addToScene?: boolean;
   assetSource?: DirectorAssetSource;
   projectionMode?: PanoramaProjectionMode;
+  hostSourceId?: string;
 }
 
 export interface CameraShotSnapshot {
@@ -1476,7 +1477,10 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
       }),
     addImportedAsset: (input) =>
       commitMutation((state) => {
-        const assetId = getNextSequentialId(
+        const existing = input.kind === "panorama" && input.hostSourceId
+          ? state.project.assets.find((asset) => asset.kind === "panorama" && asset.hostSourceId === input.hostSourceId)
+          : undefined;
+        const assetId = existing?.id ?? getNextSequentialId(
           state.project.assets.map((item) => item.id),
           "asset_",
           state.project.assets.length + 1
@@ -1490,6 +1494,7 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
           url: input.url,
           assetSource: input.kind === "panorama" ? undefined : (input.assetSource ?? "local"),
           projectionMode: input.projectionMode,
+          ...(input.hostSourceId ? { hostSourceId: input.hostSourceId } : {}),
         } satisfies DirectorAssetRef;
 
         if (input.kind === "panorama") {
@@ -1501,7 +1506,7 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
             selectedCrowdId: null,
             project: {
               ...state.project,
-              assets: [...state.project.assets, nextAsset],
+              assets: existing ? state.project.assets.map((asset) => asset === existing ? nextAsset : asset) : [...state.project.assets, nextAsset],
               panoramaAssetId: assetId,
             },
           };
@@ -2019,7 +2024,7 @@ export const useDirectorStore = create<DirectorStore>((set, get) => {
     },
     upsertHostModelAsset: (input) =>
       commitMutation((state) => {
-        const existing = state.project.assets.find((item) => item.hostSourceId === input.hostSourceId);
+        const existing = state.project.assets.find((item) => item.sourceType === "model" && item.hostSourceId === input.hostSourceId);
         // Blob URLs from the canvas only live for one page session, so a re-sent model refreshes the URL in place.
         if (existing) {
           return {

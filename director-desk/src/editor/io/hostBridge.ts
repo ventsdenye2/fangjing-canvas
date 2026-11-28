@@ -133,12 +133,16 @@ function importHostPanorama(payload: HostPanoramaPayload) {
   const sourceNodeId = normalizeString(payload.sourceNodeId);
 
   hostConnectedPanorama = edgeId && sourceNodeId ? { edgeId, sourceNodeId } : null;
+  const { project } = useDirectorStore.getState();
+  const current = project.assets.find((asset) => asset.id === project.panoramaAssetId);
+  if (current?.hostSourceId === sourceNodeId && current.url === imageUrl && current.fileName === fileName) return;
   useDirectorStore.getState().addImportedAsset({
     kind: "panorama",
     name: fileName,
     fileName,
     url: imageUrl,
     projectionMode: "backdrop",
+    hostSourceId: sourceNodeId || undefined,
   });
 }
 
@@ -288,7 +292,7 @@ function handleHostMessage(event: MessageEvent) {
 
 export function initDirectorDeskHostBridge() {
   if (initialized) {
-    return;
+    return hostMessageQueue;
   }
 
   initialized = true;
@@ -298,6 +302,7 @@ export function initDirectorDeskHostBridge() {
   hostMessageQueue = hostMessageQueue.then(() => useDirectorStore.getState().openScopedScene(initialScope));
   window.addEventListener("message", handleHostMessage);
   subscribeToPanoramaRemoval();
+  return hostMessageQueue;
 }
 
 export function clearDirectorDeskHostBridge() {

@@ -1,4 +1,8 @@
 .next/
+.npm-cache/
+.fangjing-dashboard-test/
+.playwright-cli/
+tripo.private.json*
 out/
 node_modules/
 .env*

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "fangjing-canvas": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/launch.mjs"
+      ]
+    }
+  }
+}

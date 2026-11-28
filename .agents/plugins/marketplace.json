@@ -1,9 +1,15 @@
 {
-  "name": "infinite-canvas-local",
+  "name": "fangjing-local",
   "interface": {
     "displayName": "Infinite Canvas"
   },
   "plugins": [
+    {
+      "name": "fangjing-canvas",
+      "source": { "source": "local", "path": "./plugins/fangjing-canvas" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    },
     {
       "name": "infinite-canvas",
       "source": {

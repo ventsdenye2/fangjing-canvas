@@ -1,9 +1,10 @@
 import "./styles/index.css";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { DirectorDeskShell } from "./app/layout/DirectorDeskShell";
 import { DirectorCanvas } from "./editor/canvas/DirectorCanvas";
 import { initDirectorDeskHostBridge } from "./editor/io/hostBridge";
+import { createStudioSync, type StudioSyncState } from "./editor/io/studioSync";
 import { useDirectorStore } from "./editor/store/directorStore";
 
 function isEditableShortcutTarget(target: EventTarget | null) {
@@ -15,13 +16,25 @@ function isEditableShortcutTarget(target: EventTarget | null) {
 export default function App() {
   const viewMode = useDirectorStore((state) => state.viewMode);
   const setViewMode = useDirectorStore((state) => state.setViewMode);
+  const [studioStatus, setStudioStatus] = useState<StudioSyncState | null>(null);
+  const sync = useRef<ReturnType<typeof createStudioSync> | null>(null);
 
   useEffect(() => {
-    initDirectorDeskHostBridge();
-    window.parent?.postMessage({ type: "storyai:director-desk-ready" }, window.location.origin);
+    const session = createStudioSync(initDirectorDeskHostBridge(), setStudioStatus);
+    sync.current = session;
+    const notifyReady = () => {
+      if (sync.current === session) window.parent?.postMessage({ type: "storyai:director-desk-ready" }, window.location.origin);
+    };
+    if (session.scoped) void session.open.then(notifyReady, notifyReady);
+    else notifyReady();
+    return () => {
+      sync.current = null;
+      session.stop();
+    };
   }, []);
 
-  function handleClose() {
+  async function handleClose() {
+    if (sync.current && !await sync.current.flush()) return;
     window.parent?.postMessage({ type: "storyai:director-desk-close" }, window.location.origin);
   }
 
@@ -83,6 +96,13 @@ export default function App() {
           </div>
         </div>
         <div className="top-bar-actions">
+          {studioStatus === "conflict" ? (
+            <button type="button" className="studio-sync-action" title="共享项目已修改，载入后会替换当前未保存的修改" onClick={() => void sync.current?.reload()}>载入共享版本</button>
+          ) : studioStatus === "offline" ? (
+            <button type="button" className="studio-sync-action" onClick={() => void sync.current?.flush()}>保存失败 · 重试</button>
+          ) : studioStatus === "loading" || studioStatus === "saving" ? (
+            <span className="studio-sync-status" role="status">{studioStatus === "loading" ? "正在读取…" : "正在保存…"}</span>
+          ) : null}
           <button
             className="top-bar-action-button"
             type="button"

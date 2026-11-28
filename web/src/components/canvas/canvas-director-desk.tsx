@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
-import { uploadImage } from "@/services/image-storage";
+import { uploadImage, type UploadedImage } from "@/services/image-storage";
+import { fjRequest, importFangjingFiles } from "@/services/api/fangjing";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { registerDirectorDeskSender } from "@/lib/canvas/director-desk-bridge";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
@@ -24,6 +25,28 @@ function imageFileName(node: CanvasNodeData) {
 }
 
 type DirectorDeskCanvasAsset = { sourceNodeId: string; kind: "model" | "image"; url: string; fileName: string; name: string; thumbUrl?: string };
+type DirectorCapture = { dataUrl?: string; fileName?: string };
+
+async function saveDirectorCaptures(captures: DirectorCapture[]): Promise<Array<{ fileName?: string; image: UploadedImage }>> {
+    const valid = captures.filter((capture): capture is DirectorCapture & { dataUrl: string } => /^data:image\//i.test(capture?.dataUrl ?? ""));
+    if (!valid.length) return [];
+    const studio = await fjRequest<{ service: string }>("/api/health").then((health) => health.service === "fangjing-canvas", () => false);
+    if (!studio) return Promise.all(valid.map(async ({ dataUrl, fileName }) => ({ fileName, image: await uploadImage(dataUrl) })));
+
+    const files = await Promise.all(valid.map(async ({ dataUrl, fileName }, index) => {
+        const blob = await (await fetch(dataUrl)).blob();
+        const name = fileName || `director-capture-${index + 1}.png`;
+        const bitmap = await createImageBitmap(blob);
+        const { width, height } = bitmap;
+        bitmap.close();
+        return { name, width, height, file: new File([blob], name, { type: blob.type }) };
+    }));
+    const { result } = await importFangjingFiles(files.map(({ file }) => file));
+    return files.map(({ name, file, width, height }, index) => ({
+        fileName: name,
+        image: { url: "/api/resources/" + encodeURIComponent(result.assetIds[index]), width, height, bytes: file.size, mimeType: file.type },
+    }));
+}
 
 /** Every 3D model and image on the canvas, offered in the desk's "画布" library tab whether or not it is connected. */
 function listCanvasAssets(nodes: CanvasNodeData[]): DirectorDeskCanvasAsset[] {
@@ -105,21 +128,19 @@ export function CanvasDirectorDeskOverlay({
     }, [ready, connectedKey, libraryKey]);
 
     useEffect(() => {
-        const saveCaptures = async (captures: Array<{ dataUrl?: string; fileName?: string }>) => {
+        const saveCaptures = async (captures: DirectorCapture[]) => {
             const { node: deskNode, nodes: currentNodes } = latest.current;
             let y = deskNode.position.y;
-            let lastImage: Awaited<ReturnType<typeof uploadImage>> | null = null;
-            for (const capture of captures) {
-                if (!capture.dataUrl?.startsWith("data:image/")) continue;
-                const image = await uploadImage(capture.dataUrl);
+            let lastImage: UploadedImage | null = null;
+            for (const { image, fileName } of await saveDirectorCaptures(captures)) {
                 const size = fitNodeSize(image.width, image.height, CAPTURE_MAX_SIZE, CAPTURE_MAX_SIZE);
                 const x = deskNode.position.x + deskNode.width + CAPTURE_GAP;
                 while (currentNodes.some((item) => item.position.x < x + size.width && item.position.x + item.width > x && item.position.y < y + size.height && item.position.y + item.height > y)) y += size.height + 24;
-                latest.current.onCreateImageNode({ id: `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, type: CanvasNodeType.Image, title: capture.fileName?.replace(/\.png$/i, "") || t("canvas.nodeTypes.directorDesk"), position: { x, y }, ...size, metadata: imageMetadata(image) });
+                latest.current.onCreateImageNode({ id: `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, type: CanvasNodeType.Image, title: fileName?.replace(/\.png$/i, "") || t("canvas.nodeTypes.directorDesk"), position: { x, y }, ...size, metadata: imageMetadata(image) });
                 y += size.height + 24;
                 lastImage = image;
             }
-            // The latest capture doubles as the node's thumbnail; it lives in image storage like any image node.
+            // The latest capture doubles as the node's thumbnail.
             if (lastImage) latest.current.onUpdateNodeMetadata(deskNode.id, { content: lastImage.url, storageKey: lastImage.storageKey, status: "success" });
         };
 
@@ -128,7 +149,8 @@ export function CanvasDirectorDeskOverlay({
             const type = event.data?.type;
             if (type === "storyai:director-desk-ready") setReady(true);
             if (type === "storyai:director-desk-close") latest.current.onClose();
-            if (type === "storyai:director-desk-captures-sent") void saveCaptures(Array.isArray(event.data.payload?.captures) ? event.data.payload.captures : []);
+            if (type === "storyai:director-desk-captures-sent") void saveCaptures(Array.isArray(event.data.payload?.captures) ? event.data.payload.captures : [])
+                .catch((error) => console.error("无法将导演台截图发送到画布", error));
         };
         window.addEventListener("message", handleMessage);
         return () => window.removeEventListener("message", handleMessage);

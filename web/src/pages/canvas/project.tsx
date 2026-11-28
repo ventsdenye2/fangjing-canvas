@@ -125,6 +125,8 @@ import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-manager-modal";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
+import { fjAction, fjRequest, importFangjingFiles, type FjState } from "@/services/api/fangjing";
+import { useFangjingBoardSync } from "./fangjing-board-sync";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
 import {
     CanvasNodeType,
@@ -1062,6 +1064,15 @@ function InfiniteCanvasPage() {
         if (!projectLoaded || historyPausedRef.current) return;
         updateProject(projectId, { nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo });
     }, [activeChatId, backgroundMode, chatSessions, connections, nodes, projectId, projectLoaded, showImageInfo, updateProject]);
+
+    const fangjing = useFangjingBoardSync(projectId, projectLoaded, async (next) => {
+        const refreshed = await hydrateCanvasImages(next.nodes);
+        const valid = new Set(refreshed.map(({ id }) => id));
+        setSelectedNodeIds((previous) => new Set([...previous].filter((id) => valid.has(id))));
+        setNodes(refreshed);
+        setConnections(next.connections);
+        setViewport(next.viewport);
+    });
 
     useEffect(() => {
         if (!projectLoaded) return;
@@ -3511,6 +3522,38 @@ function InfiniteCanvasPage() {
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             const generationConfig = nodeGenerationConfig(sourceNode, mode);
+            if (fangjing.online && mode === "model3d" && !isAiConfigReady(generationConfig, generationConfig.model)) {
+                try {
+                    const context = await hydrateNodeGenerationContext(buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, prompt));
+                    const reference = sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
+                        ? { dataUrl: sourceNode.metadata.content, name: sourceNode.title || "reference.png" }
+                        : context.referenceImages[0];
+                    const effectivePrompt = context.prompt.trim();
+                    if (!effectivePrompt && !reference?.dataUrl) throw new Error("请输入建模提示词或连接参考图");
+                    let assetId: string | undefined;
+                    if (reference?.dataUrl) {
+                        const response = await fetch(reference.dataUrl);
+                        if (!response.ok) throw new Error("无法读取参考图");
+                        const blob = await response.blob();
+                        const extension = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+                        const name = reference.name.replace(/[\\/:*?"<>|]/g, "_");
+                        const imported = await importFangjingFiles([new File([blob], name.includes(".") ? name : `${name}.${extension}`, { type: blob.type })]);
+                        assetId = imported.result.assetIds[0];
+                    }
+                    const state = await fjRequest<FjState>("/api/state");
+                    if (!state.setup.tripoConfigured) {
+                        const params = new URLSearchParams({ board: projectId, node: nodeId, prompt: effectivePrompt });
+                        if (assetId) params.append("asset", assetId);
+                        navigate(`/dashboard?${params.toString()}`);
+                        return;
+                    }
+                    await fjAction("tripo.submit", { boardId: projectId, nodeId, prompt: effectivePrompt, assetId });
+                    message.success("已提交 Tripo 建模任务。结果将加入当前画布。");
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "无法提交建模任务");
+                }
+                return;
+            }
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
                 return;
@@ -4028,7 +4071,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [completeVideoNodeTask, finishGenerationRequest, isAiConfigReady, message, nodeGenerationConfig, openConfigDialog, startGenerationRequest, t, trackGeneration],
+        [completeVideoNodeTask, fangjing.online, finishGenerationRequest, isAiConfigReady, message, navigate, nodeGenerationConfig, openConfigDialog, projectId, startGenerationRequest, t, trackGeneration],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -4339,6 +4382,42 @@ function InfiniteCanvasPage() {
         setPreviewImageId(imageId || null);
     }, []);
     const handleNodeViewModel3d = useCallback((node: CanvasNodeData) => setPreviewModel3dNodeId(node.id), []);
+    const fangjingSelection = selectedNodes.find((node) => node.type === CanvasNodeType.Model3d || node.type === CanvasNodeType.Image);
+    const fangjingPrompt = selectedNodes.find((node) => node.type === CanvasNodeType.Text)?.metadata;
+    const sendSelectionToFangjing = async () => {
+        try {
+            const params = new URLSearchParams();
+            const prompt = fangjingPrompt?.content || fangjingPrompt?.prompt;
+            if (prompt) params.set("prompt", prompt);
+            if (fangjingSelection?.metadata?.fangjingModelId) params.set("model", fangjingSelection.metadata.fangjingModelId);
+            else if (fangjingSelection) {
+                const metadata = fangjingSelection.metadata;
+                const url = await resolveMediaUrl(metadata?.storageKey, metadata?.content || "");
+                if (!url) throw new Error("所选节点没有可用的文件");
+                if (url.startsWith("/api/resources/")) {
+                    const snapshot = await fjRequest<FjState>("/api/state");
+                    const resourceId = url.split("/").at(-1);
+                    const assetId = snapshot.project.assets.find((asset) => asset.resourceId === resourceId)?.id;
+                    if (assetId) params.append("asset", assetId);
+                }
+                if (!params.has("asset")) {
+                    const response = await fetch(url);
+                    if (!response.ok) throw new Error("无法读取所选节点的文件");
+                    const blob = await response.blob();
+                    const extension = fangjingSelection.type === CanvasNodeType.Model3d ? "glb" : blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+                    const title = fangjingSelection.title.replace(/[\\/:*?"<>|]/g, "_");
+                    const result = await importFangjingFiles([new File([blob], title.endsWith(`.${extension}`) ? title : `${title}.${extension}`, { type: blob.type || metadata?.mimeType })]);
+                    for (const id of result.result.assetIds) params.append("asset", id);
+                }
+            }
+            params.set("board", projectId);
+            const source = fangjingSelection || selectedNodes.find((node) => node.type === CanvasNodeType.Text);
+            if (source) params.set("node", source.id);
+            navigate(`/dashboard?${params.toString()}`);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "读入方境工作台失败");
+        }
+    };
     const handleNodeViewDirectorDesk = useCallback((node: CanvasNodeData) => setPreviewDirectorDeskNodeId(node.id), []);
     // Lets an Agent command open the desk overlay it targets; the overlay then registers itself as the receiver.
     useEffect(() => {
@@ -4496,6 +4575,9 @@ function InfiniteCanvasPage() {
                     agentOpen={agentPanelOpen}
                     compactAgentStatus={{ connected: localAgentConnected, enabled: localAgentEnabled, activity: localAgentActivity }}
                     onToggleAgent={toggleAgentPanel}
+                    onDashboard={fangjing.online ? () => navigate(`/dashboard?board=${encodeURIComponent(projectId)}`) : undefined}
+                    onVoxelize={fangjing.online && (fangjingSelection || fangjingPrompt) ? () => void sendSelectionToFangjing() : undefined}
+                    syncProblem={fangjing.problem}
                 />
 
                 <InfiniteCanvas

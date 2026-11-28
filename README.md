@@ -1,3 +1,13 @@
+## 方境无限画布 · Fangjing Canvas
+
+这是面向 WorkBuddy、ChatGPT 桌面和标准 MCP 客户端的本地体素创作工具。HTML Dashboard 和 Agent 操控同一个工程。支持带贴图的模型转体素、上色和增删、场景摆放、Tripo 生成，以及 GLB、方境工程和天工包导出。体素转换内置于工具。
+
+**给 Agent 的安装指令**
+
+> 在 GitHub 找到 ventsdenye2/fangjing-canvas，按 INSTALL_AGENT.md 为当前桌面宿主安装。打开本机 Dashboard 提示我填写 Tripo API Key，然后读取工程验证连接。
+
+[安装与首次配置](INSTALL_AGENT.md) · [Agent 操作说明](studio/actions.md)
+
 <p align="center">
   <img src="web/public/logo.svg" width="96" alt="infinite-canvas logo">
 </p>

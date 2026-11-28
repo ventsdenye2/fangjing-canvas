@@ -1,0 +1,16 @@
+{
+  "name": "fangjing-canvas",
+  "version": "1.0.0",
+  "description": "方境无限画布，本地体素创作与场景编辑",
+  "author": {
+    "name": "ventsdenye2"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/ventsdenye2/fangjing-canvas",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "方境无限画布",
+    "shortDescription": "本地画布、Tripo 与体素场景编辑"
+  }
+}

@@ -177,6 +177,17 @@ textarea:focus-visible {
   color: rgb(var(--text-rgb));
 }
 
+.studio-sync-action,
+.studio-sync-status {
+  color: rgb(var(--text-muted-rgb));
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.studio-sync-action:hover {
+  color: rgb(var(--text-rgb));
+}
+
 .ui-panel,
 .panel-card {
   border: 1px solid rgb(var(--border-rgb) / 0.42);

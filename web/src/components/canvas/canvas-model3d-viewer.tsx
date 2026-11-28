@@ -4,27 +4,19 @@ import { useTranslation } from "react-i18next";
 
 import type { CanvasTheme } from "@/lib/canvas-theme";
 
-// three.js is loaded from a CDN on demand so the app bundle stays free of a 3D dependency,
-// matching the panorama plugin. Vite must not resolve these at build time, hence @vite-ignore.
-const THREE_VERSION = "0.180.0";
 let threePromise: Promise<[any, any, any]> | undefined;
 let fbxPromise: Promise<any> | undefined;
 
-function threeBase() {
-    return `https://esm.sh/three@${THREE_VERSION}`;
-}
-
 function loadThree() {
     if (!threePromise) {
-        const base = threeBase();
-        threePromise = Promise.all([import(/* @vite-ignore */ base), import(/* @vite-ignore */ `${base}/examples/jsm/loaders/GLTFLoader.js`), import(/* @vite-ignore */ `${base}/examples/jsm/controls/OrbitControls.js`)]) as Promise<[any, any, any]>;
+        threePromise = Promise.all([import("three"), import("three/addons/loaders/GLTFLoader.js"), import("three/addons/controls/OrbitControls.js")]);
     }
     return threePromise;
 }
 
-/** FBX pulls in its own parser, so it is fetched only for a model that actually needs it. */
+/** FBX pulls in its own parser, so load it only for a model that needs it. */
 function loadFbxLoader() {
-    if (!fbxPromise) fbxPromise = import(/* @vite-ignore */ `${threeBase()}/examples/jsm/loaders/FBXLoader.js`).then((module: any) => module.FBXLoader);
+    if (!fbxPromise) fbxPromise = import("three/addons/loaders/FBXLoader.js").then((module) => module.FBXLoader);
     return fbxPromise;
 }
 

@@ -89,6 +89,7 @@ export type CanvasNodeMetadata = {
     videoTaskId?: string;
     videoTaskProvider?: "openai" | "gemini";
     model3dTaskId?: string;
+    fangjingModelId?: string;
     model3dPreview?: string;
     model3dPreviewKey?: string;
     model3dTexture?: string;

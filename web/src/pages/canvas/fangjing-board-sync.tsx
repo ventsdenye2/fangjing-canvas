@@ -1,0 +1,199 @@
+import { useEffect, useRef, useState } from "react";
+import { useParams } from "react-router-dom";
+import { fjAction, fjRequest, watchFangjing, type Board, type FjState } from "@/services/api/fangjing";
+import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import CanvasProjectPage from "./project";
+
+function boardProject(board: Board, local?: CanvasProject): CanvasProject {
+    const now = new Date().toISOString();
+    return {
+        createdAt: now,
+        updatedAt: now,
+        chatSessions: [],
+        activeChatId: null,
+        backgroundMode: "lines",
+        showImageInfo: false,
+        ...local,
+        id: board.id,
+        title: board.name,
+        nodes: board.canvas?.nodes || board.nodes,
+        connections: board.canvas?.connections || board.edges,
+        viewport: board.canvas?.viewport || board.viewport || local?.viewport || { x: 0, y: 0, k: 1 },
+    };
+}
+
+export function FangjingCanvasProject() {
+    const { id = "" } = useParams();
+    const hydrated = useCanvasStore((state) => state.hydrated);
+    const local = useCanvasStore((state) => state.projects.some((project) => project.id === id));
+    const [checked, setChecked] = useState("");
+    useEffect(() => {
+        if (!hydrated || local) return;
+        let active = true;
+        void fjRequest<FjState>("/api/state")
+            .then((state) => {
+                if (!active) return;
+                const board = state.project.boards.find((item) => item.id === id);
+                if (board) {
+                    const store = useCanvasStore.getState();
+                    store.replaceProjects([boardProject(board), ...store.projects.filter((item) => item.id !== id)], store.deletedProjects);
+                }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+                if (active) setChecked(id);
+            });
+        return () => {
+            active = false;
+        };
+    }, [hydrated, id, local]);
+    if (!hydrated || (!local && checked !== id)) return <main className="p-8">正在读取画布…</main>;
+    return <CanvasProjectPage />;
+}
+
+function graph(project: CanvasProject) {
+    const nodes = project.nodes.map((node) => {
+        if (!node.metadata) return node;
+        const metadata = { ...node.metadata };
+        if (!metadata.content || metadata.content.startsWith("blob:")) delete metadata.content;
+        if (!metadata.model3dPreview || metadata.model3dPreview.startsWith("blob:")) delete metadata.model3dPreview;
+        if (metadata.images) metadata.images = metadata.images.map((image) => (image.content?.startsWith("blob:") ? { ...image, content: "" } : image));
+        return { ...node, metadata };
+    });
+    return { name: project.title, nodes, edges: project.connections, viewport: project.viewport };
+}
+
+type Graph = ReturnType<typeof graph>;
+const signature = (value: unknown) => JSON.stringify(value);
+function changes<T extends { id: string }>(base: T[], local: T[]) {
+    const previous = new Map(base.map((item) => [item.id, signature(item)]));
+    const current = new Set(local.map(({ id }) => id));
+    const remove = base.filter(({ id }) => !current.has(id)).map(({ id }) => id);
+    const upsert = local.filter((item) => previous.get(item.id) !== signature(item));
+    return remove.length || upsert.length ? { remove, upsert } : undefined;
+}
+
+function delta(base: Graph, local: Graph) {
+    return { name: base.name !== local.name ? local.name : undefined, viewport: signature(base.viewport) !== signature(local.viewport) ? local.viewport : undefined, nodes: changes(base.nodes, local.nodes), edges: changes(base.edges, local.edges) };
+}
+
+function merge<T extends { id: string }>(base: T[], patch?: { remove: string[]; upsert: T[] }) {
+    if (!patch) return base;
+    const next = new Map(base.map((item) => [item.id, item]));
+    for (const id of patch.remove) next.delete(id);
+    for (const item of patch.upsert) next.set(item.id, item);
+    return Array.from(next.values());
+}
+
+export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, apply: (project: CanvasProject) => Promise<void>) {
+    const [online, setOnline] = useState(false);
+    const [problem, setProblem] = useState("");
+    const applyRef = useRef(apply);
+    applyRef.current = apply;
+    useEffect(() => {
+        if (!projectLoaded || !projectId) return;
+        let lastRevision = -1;
+        let acknowledged: Graph | undefined;
+        let sent = false;
+        let ready = false;
+        let applying = false;
+        let active = true;
+        let nested = false;
+        let queuedRemote: FjState | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const write = async () => {
+            if (!ready || applying || sent) return;
+            const project = useCanvasStore.getState().openProject(projectId);
+            if (!project) return;
+            const payload = graph(project);
+            if (signature(payload) === signature(acknowledged)) return;
+            sent = true;
+            try {
+                const { state } = await fjAction(acknowledged ? "board.patch" : "board.update", { boardId: projectId, ...(acknowledged ? delta(acknowledged, payload) : payload) });
+                acknowledged = payload;
+                if (!queuedRemote || queuedRemote.revision < state.revision) queuedRemote = state;
+                if (active) setProblem("");
+            } catch (error) {
+                if (active) setProblem(error instanceof Error ? error.message : "同步失败");
+            } finally {
+                sent = false;
+                if (queuedRemote) {
+                    const next = queuedRemote;
+                    queuedRemote = undefined;
+                    await receive(next);
+                }
+                if (active && useCanvasStore.getState().openProject(projectId) !== project) schedule();
+            }
+        };
+        function schedule() {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => void write(), 250);
+        }
+        async function receive(state: FjState) {
+            if (!active || state.revision <= lastRevision) return;
+            if (sent || applying) {
+                if (!queuedRemote || queuedRemote.revision < state.revision) queuedRemote = state;
+                return;
+            }
+            lastRevision = state.revision;
+            const local = useCanvasStore.getState().openProject(projectId);
+            if (!local) return;
+            ready = true;
+            const board = state.project.boards.find(({ id }) => id === projectId);
+            if (!board) {
+                schedule();
+                return;
+            }
+            const remote = boardProject(board, local);
+            const remoteGraph = graph(remote);
+            if (signature(remoteGraph) === signature(acknowledged)) return;
+            const localGraph = graph(local);
+            const pending = acknowledged ? delta(acknowledged, localGraph) : undefined;
+            acknowledged = remoteGraph;
+            const next = { ...remote, title: pending?.name ?? remote.title, viewport: pending?.viewport ?? remote.viewport, nodes: merge(remote.nodes, pending?.nodes), connections: merge(remote.connections, pending?.edges) };
+            if (signature(graph(next)) === signature(localGraph)) return;
+            applying = true;
+            try {
+                const store = useCanvasStore.getState();
+                nested = true;
+                store.replaceProjects(
+                    store.projects.map((item) => (item.id === projectId ? next : item)),
+                    store.deletedProjects,
+                );
+                nested = false;
+                await applyRef.current(next);
+            } catch (error) {
+                if (active) setProblem(error instanceof Error ? error.message : "载入远程画布修改失败");
+            } finally {
+                applying = false;
+                if (pending) schedule();
+                if (queuedRemote) {
+                    const next = queuedRemote;
+                    queuedRemote = undefined;
+                    await receive(next);
+                }
+            }
+        }
+        const stop = watchFangjing(
+            (state) => void receive(state),
+            (connected) => {
+                setOnline(connected);
+                if (connected) schedule();
+            },
+        );
+        const unsubscribe = useCanvasStore.subscribe((state, previous) => {
+            if (nested || applying) return;
+            if (state.openProject(projectId) !== previous.projects.find((item) => item.id === projectId)) schedule();
+        });
+        return () => {
+            if (timer) {
+                clearTimeout(timer);
+                void write();
+            }
+            active = false;
+            unsubscribe();
+            stop();
+        };
+    }, [projectId, projectLoaded]);
+    return { online, problem };
+}

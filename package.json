@@ -1,9 +1,17 @@
 {
-    "name": "infinite-canvas-workspace",
+    "name": "fangjing-canvas",
     "private": true,
     "type": "module",
     "scripts": {
+        "setup": "node studio/install.mjs",
+        "start": "node studio/server/index.mjs",
+        "mcp": "node studio/mcp.mjs",
         "dev": "node scripts/dev.mjs",
         "dev:agent": "node scripts/dev.mjs --agent"
+    },
+    "dependencies": {
+        "@modelcontextprotocol/sdk": "^1.32.2",
+        "undici": "^7.30.2",
+        "zod": "^3.25.76"
     }
 }
