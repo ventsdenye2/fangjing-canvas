@@ -4,7 +4,7 @@ export type Vec = [number, number, number];
 export type Bounds = { min: Vec; max: Vec };
 export type VoxelAsset = { id: string; name: string; dimensions: Vec; voxelSize: number; origin: Vec; cells: Record<string, string> };
 export type VoxelNode = { id: string; name: string; assetId?: string; parentId?: string; visible: boolean; locked: boolean; position: Vec; rotation: Vec; scale: Vec };
-export type FjModel = { id: string; name: string; instanceId?: string; project: { assets: VoxelAsset[]; nodes: VoxelNode[]; updatedAt?: string }; scope?: { nodeIds?: string[]; bounds?: Bounds } | null };
+export type FjModel = { id: string; name: string; instanceId?: string; project: { assets: (Omit<VoxelAsset, "cells"> & { cellCount: number })[]; nodes: VoxelNode[]; updatedAt?: string }; scope?: { nodeIds?: string[]; bounds?: Bounds } | null };
 export type Instance = { id: string; modelId?: string; name?: string; kind?: string; parentId?: string; visible?: boolean; locked?: boolean; position: Vec; rotation: Vec; scale: Vec };
 export type FjScene = { id: string; name: string; instances: Instance[] };
 export type FjAsset = { id: string; name: string; mime: string; size: number; resourceId: string; url?: string; metadata?: { taskId?: string; rigType?: string } };
@@ -31,27 +31,28 @@ export async function fjRequest<T>(path: string, method = "GET", data?: object, 
 }
 
 export function fjAction<T = unknown>(type: string, fields: object = {}) {
-    return fjRequest<{ state: FjState; result: T }>("/api/actions", "POST", { type, ...fields });
+    return fjRequest<{ state: FjState; result: T }>("/api/actions?summary=1", "POST", { type, ...fields });
 }
 
-export function watchFangjing(onState: (state: FjState) => void, onConnection?: (connected: boolean) => void) {
-    let active = true;
-    const events = new EventSource("/api/events");
-    events.addEventListener("change", (event: MessageEvent<string>) => {
-        const parsed = JSON.parse(event.data) as FjState;
-        onState(parsed);
-    });
-    events.onopen = () => onConnection?.(true);
-    events.onerror = () => onConnection?.(false);
-    void fjRequest<FjState>("/api/state")
-        .then((state) => {
-            if (active) onState(state);
-        })
-        .catch(() => {
-            if (active) onConnection?.(false);
-        });
+export function watchFangjing(onState: (state: FjState) => void, onConnection?: (connected: boolean) => void, boardId?: string) {
+    let events: EventSource;
+    function connect(focusedAt: number) {
+        events?.close();
+        const query = new URLSearchParams({ summary: "1" });
+        if (boardId) {
+            query.set("boardId", boardId);
+            query.set("focusedAt", String(focusedAt));
+        }
+        events = new EventSource("/api/events?" + query);
+        events.addEventListener("change", (event: MessageEvent<string>) => onState(JSON.parse(event.data) as FjState));
+        events.onopen = () => onConnection?.(true);
+        events.onerror = () => onConnection?.(false);
+    }
+    const focus = () => connect(Date.now());
+    connect(document.visibilityState === "visible" ? Date.now() : 0);
+    if (boardId) window.addEventListener("focus", focus);
     return () => {
-        active = false;
+        window.removeEventListener("focus", focus);
         events.close();
     };
 }

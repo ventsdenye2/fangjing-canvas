@@ -57,7 +57,59 @@ function markExterior(grid, [width, height, depth]) {
   return outside;
 }
 
-function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, signal, warn) {
+function colorSolidInterior(grid, dimensions, volume, sample, cells, signal, progress) {
+  const [width, height, depth] = dimensions;
+  const plane = width * height;
+  // Only occupied cells need queue storage. A sparse 512 grid can be much larger.
+  const queue = new Uint32Array(volume);
+  const colorIds = new Uint32Array(volume);
+  const palette = [];
+  const paletteIndex = new Map();
+  let tail = 0;
+  progress?.(0.55, '正在采样模型表面颜色');
+  for (let index = 0; index < grid.length; index++) {
+    if ((index & 8191) === 0) signal?.throwIfAborted();
+    if (grid[index] !== 1) continue;
+    const color = sample(index % width, Math.floor(index / width) % height, Math.floor(index / plane));
+    let id = paletteIndex.get(color);
+    if (id === undefined) {
+      id = palette.length;
+      paletteIndex.set(color, id);
+      palette.push(color);
+    }
+    queue[tail] = index;
+    colorIds[tail++] = id;
+  }
+  progress?.(0.73, '正在向封闭内部填充颜色');
+  let colorId;
+  const enqueue = (index) => {
+    if (grid[index] !== 0) return;
+    grid[index] = 3;
+    queue[tail] = index;
+    colorIds[tail++] = colorId;
+  };
+
+  // A multi-source sweep follows the shortest face-connected route from each sampled surface.
+  // It crosses neither exterior space nor existing surface cells, keeping separate enclosures independent.
+  for (let head = 0; head < tail; head++) {
+    if ((head & 8191) === 0) signal?.throwIfAborted();
+    const index = queue[head];
+    const x = index % width;
+    const y = Math.floor(index / width) % height;
+    const z = Math.floor(index / plane);
+    colorId = colorIds[head];
+    cells[x + ',' + y + ',' + z] = palette[colorId];
+    if (x > 0) enqueue(index - 1);
+    if (x + 1 < width) enqueue(index + 1);
+    if (y > 0) enqueue(index - width);
+    if (y + 1 < height) enqueue(index + width);
+    if (z > 0) enqueue(index - plane);
+    if (z + 1 < depth) enqueue(index + plane);
+  }
+  if (tail !== volume) throw Error('实心体素填充不完整');
+}
+
+function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, signal, warn, progress) {
   const bounds = bvh.getBoundingBox(new THREE.Box3());
   const extents = bounds.getSize(new THREE.Vector3()).toArray();
   const voxelSize = Math.max(...extents) / resolution;
@@ -74,9 +126,13 @@ function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, sign
   let occupied = 0;
   let visited = 0;
 
-  function colorCell(x, y, z) {
+  function sample(x, y, z) {
     center.set(origin[0] + (x + 0.5) * voxelSize, origin[1] + (y + 0.5) * voxelSize, origin[2] + (z + 0.5) * voxelSize);
-    cells[x + ',' + y + ',' + z] = sampleColor(center);
+    return sampleColor(center);
+  }
+
+  function colorCell(x, y, z) {
+    cells[x + ',' + y + ',' + z] = sample(x, y, z);
   }
 
   // Test contiguous regions against the BVH before subdividing them.
@@ -112,10 +168,13 @@ function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, sign
   if (grid) {
     const filled = grid.length - markExterior(grid, dimensions);
     if (filled > maxCells) throw Error('实心体素数量超过 5,000,000，请降低分辨率。');
-    if (filled === occupied) warn('没有检测到封闭的内部空间，已保留表面体素。');
-    for (let index = 0; index < grid.length; index++) {
-      if ((index & 8191) === 0) signal?.throwIfAborted();
-      if (grid[index] !== 2) colorCell(index % width, Math.floor(index / width) % height, Math.floor(index / plane));
+    if (filled > occupied) colorSolidInterior(grid, dimensions, filled, sample, cells, signal, progress);
+    else {
+      warn('没有检测到封闭的内部空间，已保留表面体素。');
+      for (let index = 0; index < grid.length; index++) {
+        if ((index & 8191) === 0) signal?.throwIfAborted();
+        if (grid[index] === 1) colorCell(index % width, Math.floor(index / width) % height, Math.floor(index / plane));
+      }
     }
   }
   return { id: randomUUID(), name, dimensions, voxelSize, origin, cells, sourceId, resolution };
@@ -142,7 +201,7 @@ export async function voxelize({ files, resolution = 64, mode = 'shell', name, s
   const sourceId = randomUUID();
   const index = buildTriangleIndex(scene);
   progress?.(0.32, '正在生成体素');
-  const asset = voxelAsset(index, resolution, mode, displayName, sourceId, signal, warn);
+  const asset = voxelAsset(index, resolution, mode, displayName, sourceId, signal, warn, progress);
   progress?.(0.85, '正在打包模型与源文件');
   const source = {
     id: sourceId,

@@ -3,9 +3,10 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { actionTypes, fail, lookup, reduceProject, required } from './actions.mjs';
+import { actionTypes, fail, lookup, paintModel, reduceProject, required } from './actions.mjs';
 import { composeScene } from '../scene-operations.mjs';
 import { prepareTripoAnimation } from '../tripo.mjs';
+import { assetTitle, automaticNodeTitle, renamedFile, tripoFilename, tripoTitle } from './asset-names.mjs';
 import { bambuLink, sendBlenderAssets } from './native-assets.mjs';
 
 const timestamp = () => new Date().toISOString();
@@ -18,7 +19,7 @@ async function configured(dataDir) {
     return Boolean(settings?.keys?.[settings.region]);
 }
 
-function workerVoxelize(input, signal, progress) {
+export function workerVoxelize(input, signal, progress) {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL('./voxel-worker.mjs', import.meta.url), { workerData: input });
@@ -54,16 +55,46 @@ function addModel(project, modelProject, name, jobId = null) {
     return model;
 }
 
+function linkedResource(node, id) {
+    const data = node.metadata;
+    return data?.resourceId === id || (typeof data?.content === 'string' && data.content.split(/[?#]/u, 1)[0].endsWith(`/api/resources/${id}`));
+}
+
+function renameAsset(project, action) {
+    const asset = lookup(project.assets, action.assetId, 'Asset');
+    const previous = { ...asset };
+    const name = required(renamedFile(required(action.name, 'name'), asset.name), 'valid asset name');
+    if (name === previous.name) return { assetId: asset.id, name, nodeIds: [] };
+    asset.name = name;
+    asset.metadata = { ...asset.metadata, title: assetTitle(name) };
+    const nodeIds = [];
+    for (const board of project.boards) {
+        for (const node of board.nodes) {
+            if (!linkedResource(node, asset.id) || !automaticNodeTitle(node, previous)) continue;
+            const title = node.title === previous.name ? name : assetTitle(name);
+            reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...node, title, metadata: { ...node.metadata, assetAutoTitle: title } } });
+            nodeIds.push(node.id);
+        }
+    }
+    return { assetId: asset.id, name, nodeIds };
+}
+
 function attachGeneratedAsset(project, input, kind, asset, text) {
     const board = project.boards.find(({ id }) => id === input.boardId);
     if (!board) return null;
     const from = board.nodes.find(({ id }) => id === input.nodeId);
     if (!from) return null;
+    let title = from.title;
     const metadata = { ...from.metadata, generatedAssetIds: [...new Set([...(from.metadata?.generatedAssetIds ?? []), asset.id])] };
     if (input.operation === 'animations/rig-check') {
         const { riggable, rigType, taskId } = asset.metadata;
         metadata.tripoRigCheck = { riggable, rigType, taskId };
     } else if (from.type === kind) {
+        const previous = project.assets.find(({ id }) => linkedResource(from, id));
+        if (input.name && automaticNodeTitle(from, previous)) {
+            title = assetTitle(asset.name);
+            metadata.assetAutoTitle = title;
+        }
         Object.assign(metadata, {
             content: text ?? asset.url, storageKey: undefined, mimeType: asset.mime, bytes: asset.size,
             status: 'success', generationMode: kind, resourceId: asset.id,
@@ -73,8 +104,180 @@ function attachGeneratedAsset(project, input, kind, asset, text) {
             ...asset.metadata?.rigType && { model3dRigType: asset.metadata.rigType },
         });
     }
-    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...from, metadata } });
+    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...from, title, metadata } });
     return from.id;
+}
+
+function workflowOperation(kind, input) {
+    if (kind === 'voxel') return 'voxelize';
+    if (input.assetIds?.length > 1) return 'generation/multiview-to-model';
+    return input.assetIds?.length || input.input ? 'generation/image-to-model' : 'generation/text-to-model';
+}
+
+function addWorkflowNode(project, board, node, anchor) {
+    const gap = 48;
+    const finite = (value, fallback = 0) => Number.isFinite(value) ? value : fallback;
+    const x = anchor ? finite(anchor.position?.x) + finite(anchor.width, 300) + gap : -finite(board.viewport?.x) / (finite(board.viewport?.k, 1) || 1);
+    let y = anchor ? finite(anchor.position?.y) : -finite(board.viewport?.y) / (finite(board.viewport?.k, 1) || 1);
+    for (;;) {
+        const overlaps = board.nodes.filter((other) => {
+            const otherX = finite(other.position?.x);
+            const otherY = finite(other.position?.y);
+            return x < otherX + finite(other.width, 300) + gap / 2 && x + node.width + gap / 2 > otherX
+                && y < otherY + finite(other.height, 220) + gap / 2 && y + node.height + gap / 2 > otherY;
+        });
+        if (!overlaps.length) break;
+        y = overlaps.reduce((bottom, other) => Math.max(bottom, finite(other.position?.y) + finite(other.height, 220) + gap), y);
+    }
+    const placed = { ...node, id: randomUUID(), position: { x, y } };
+    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: placed });
+    return placed;
+}
+
+function linkWorkflowNodes(project, board, from, to) {
+    if (!from || from.id === to.id || board.edges.some((edge) => edge.fromNodeId === from.id && edge.toNodeId === to.id)) return;
+    const edge = { id: randomUUID(), fromNodeId: from.id, toNodeId: to.id };
+    reduceProject(project, { type: 'board.edge.upsert', boardId: board.id, edge });
+}
+
+async function editModelVersion(project, action) {
+    const { boardId, nodeId, modelId, mode, editedProject, edits } = action;
+    if (mode !== 'current' && mode !== 'new') fail('Expected current or new voxel save mode');
+    if ((editedProject === undefined) === (edits === undefined)) fail('Provide voxel edits or an edited project');
+    const expected = required(action.expectedModelUpdatedAt, 'expected model update time');
+    const board = lookup(project.boards, boardId, 'Board');
+    const origin = lookup(board.nodes, nodeId, 'Canvas node');
+    if (origin.type !== 'model3d' || origin.metadata?.fangjingModelId !== modelId) fail('The canvas node points to a different voxel version', 409);
+    const source = lookup(project.models, modelId, 'Voxel model');
+    if (source.project.updatedAt !== expected) fail('The voxel model changed while it was being edited', 409);
+    const editedName = typeof editedProject?.name === 'string' && editedProject.name !== source.project.name ? editedProject.name.trim() : '';
+    const name = required(action.name ?? (editedName || (mode === 'new' ? source.name + ' · 编辑版' : source.name)), 'name');
+    const id = randomUUID();
+    const updatedAt = new Date(Math.max(Date.now(), Date.parse(source.project.updatedAt) + 1 || 0)).toISOString();
+    const { validateProject } = await import('../geometry/archive.mjs');
+    const validate = (value) => {
+        try { validateProject(value); }
+        catch (error) { fail(`Invalid edited voxel project: ${error.message}`); }
+    };
+    if (editedProject !== undefined) validate(editedProject);
+    const version = {
+        ...source, id, name, parentModelId: source.id, instanceId: undefined, createdAt: timestamp(),
+        privateToCanvasNode: mode === 'current' ? { boardId, nodeId } : undefined,
+        scope: structuredClone(source.scope),
+        project: { ...(editedProject === undefined ? source.project : structuredClone(editedProject)), id, name, updatedAt },
+    };
+    const count = edits === undefined ? null : paintModel(version, edits, { independentParts: true }).count;
+    if (edits !== undefined) validate(version.project);
+
+    project.models.push(version);
+    const versionMetadata = {
+        status: 'success', mimeType: 'model/gltf-binary', fangjingModelId: version.id,
+        content: `/api/models/${version.id}/preview.glb`, voxelVersion: { parentModelId: source.id, updatedAt: version.project.updatedAt },
+    };
+    let output = origin;
+    if (mode === 'current') {
+        output = { ...origin, ...(name !== source.name && { title: name }), metadata: {
+            ...origin.metadata, ...versionMetadata, resourceId: undefined, storageKey: undefined,
+            model3dPreview: undefined, model3dPreviewKey: undefined, errorDetails: undefined,
+        } };
+        reduceProject(project, { type: 'board.node.upsert', boardId, node: output });
+    } else {
+        output = addWorkflowNode(project, board, {
+            type: 'model3d', title: name, width: origin.width || 310, height: origin.height || 260,
+            metadata: { ...versionMetadata, generationMode: 'model3d', assetAutoTitle: name },
+        }, origin);
+        linkWorkflowNodes(project, board, origin, output);
+    }
+    return { boardId, nodeId: output.id, modelId: version.id, mode, updatedAt: version.project.updatedAt, count };
+}
+
+function addSourceNode(project, board, asset, anchor) {
+    const kind = asset.mime?.startsWith('image/') ? 'image' : /\.(glb|gltf|fbx|obj)$/i.test(asset.name) ? 'model3d' : 'text';
+    const canPreview = !/\.obj$/i.test(asset.name);
+    return addWorkflowNode(project, board, {
+        type: kind, title: assetTitle(asset.name), width: kind === 'text' ? 270 : 310, height: kind === 'text' ? 140 : 240,
+        metadata: {
+            status: 'success', sourceAssetId: asset.id, resourceId: asset.id,
+            mimeType: asset.mime, content: kind === 'text' ? asset.name : canPreview ? asset.url ?? `/api/resources/${asset.id}` : undefined,
+            assetAutoTitle: assetTitle(asset.name),
+        },
+    }, anchor);
+}
+
+function startWorkflow(project, job, previous) {
+    const { input, kind } = job;
+    const board = project.boards.find(({ id }) => id === input.boardId);
+    if (!board) return;
+    const prior = previous && board.nodes.find((node) => node.id === previous.resultNodeId && node.metadata?.workflow?.jobId === previous.id);
+    const workflow = {
+        kind, jobId: job.id, status: 'queued', operation: workflowOperation(kind, input), sourceAssetIds: input.assetIds ?? [],
+        ...(input.prompt && { prompt: input.prompt }),
+        ...(kind === 'voxel' && { resolution: input.resolution, mode: input.mode }),
+        ...(previous && { retryOf: previous.id }),
+    };
+    if (prior) {
+        job.resultNodeId = prior.id;
+        job.sourceNodeId = prior.metadata.workflow.sourceNodeId;
+        const metadata = { ...prior.metadata, status: 'loading', errorDetails: undefined, workflow: { ...prior.metadata.workflow, ...workflow } };
+        reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...prior, metadata } });
+        return;
+    }
+
+    const explicit = board.nodes.find(({ id }) => id === (input.sourceNodeId ?? input.nodeId));
+    const desk = board.nodes.find(({ id }) => id === input.deskNodeId);
+    const sources = explicit ? [explicit] : [];
+    const assets = (input.assetIds ?? []).map((id) => project.assets.find((asset) => asset.id === id)).filter(Boolean);
+    const sourceAssets = kind === 'voxel' ? assets.filter((asset) => /\.(glb|obj)$/i.test(asset.name)).slice(0, 1) : assets;
+    for (const asset of sourceAssets) {
+        const matching = board.nodes.filter((node) => linkedResource(node, asset.id));
+        const source = matching.length > 1 && desk ? matching.find(({ id }) => id === explicit?.id) : matching[0];
+        if (source) {
+            if (!sources.some(({ id }) => id === source.id)) sources.push(source);
+        } else if ((!explicit && !desk) || kind === 'tripo' && explicit?.type === 'text') {
+            sources.push(addSourceNode(project, board, asset, sources.at(-1)));
+        }
+    }
+    if (!sources.length && desk) sources.push(desk);
+    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    let promptNode = prompt ? sources.find((node) => node.type === 'text' && String(node.metadata?.content ?? '').trim() === prompt) : undefined;
+    if (prompt && !promptNode) {
+        promptNode = addWorkflowNode(project, board, {
+            type: 'text', title: `提示词 · ${job.name}`, width: 290, height: 160,
+            metadata: { content: prompt, status: 'success' },
+        }, sources[0]);
+    }
+    if (promptNode) for (const source of sources) linkWorkflowNodes(project, board, source, promptNode);
+    const upstream = promptNode ? [promptNode] : sources;
+    job.sourceNodeId = upstream[0]?.id;
+    const title = kind === 'voxel' ? `转为体素 · ${job.name || '模型'}` : job.name;
+    const result = addWorkflowNode(project, board, {
+        type: 'model3d', title, width: 310, height: 260,
+        metadata: {
+            status: 'loading', generationMode: 'model3d', assetAutoTitle: title,
+            workflow: { ...workflow, sourceNodeId: job.sourceNodeId, sourceNodeIds: [...new Set([...sources, ...upstream].map(({ id }) => id))] },
+        },
+    }, upstream[0]);
+    job.resultNodeId = result.id;
+    for (const source of upstream) linkWorkflowNodes(project, board, source, result);
+}
+
+function updateWorkflowNode(project, job, status, fields = {}) {
+    const board = project.boards.find(({ id }) => id === job.boardId);
+    const node = board?.nodes.find(({ id, metadata }) => id === job.resultNodeId && metadata?.workflow?.jobId === job.id);
+    if (!node) return null;
+    const canvasStatus = { queued: 'loading', running: 'loading', succeeded: 'success', failed: 'error', cancelled: 'idle' }[status];
+    const metadata = {
+        ...node.metadata, ...fields, status: canvasStatus,
+        errorDetails: status === 'failed' ? job.error : status === 'cancelled' ? '任务已取消' : undefined,
+        workflow: { ...node.metadata.workflow, status, ...(job.taskId && { taskId: job.taskId }) },
+    };
+    reduceProject(project, { type: 'board.node.upsert', boardId: board.id, node: { ...node, metadata } });
+    return node.id;
+}
+
+function receipt(job) {
+    const { id, boardId, resultNodeId, sourceNodeId } = job;
+    return { jobId: id, ...(resultNodeId && { boardId, resultNodeId, sourceNodeId }) };
 }
 
 export async function openProjectService({ dataDir, geometry: providedGeometry, tripo: providedTripo, creative: providedCreative }) {
@@ -89,7 +292,21 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     const cellCounts = new WeakMap();
     const modelFiles = new WeakMap();
     const modelPreviews = new WeakMap();
+    let previewQueue = Promise.resolve();
     let storage;
+    const openCanvases = new Set();
+    function activeBoardId() {
+        let current;
+        for (const canvas of openCanvases) {
+            if ((!current || canvas.focusedAt >= current.focusedAt) && storage.project.boards.some(board => board.id === canvas.boardId)) current = canvas;
+        }
+        return current?.boardId ?? null;
+    }
+    function trackCanvas(boardId, focusedAt) {
+        const canvas = { boardId, focusedAt };
+        openCanvases.add(canvas);
+        return () => openCanvases.delete(canvas);
+    }
     const geometry = () => providedGeometry ?? import('../geometry/index.mjs');
     const tripo = () => providedTripo ?? import('../tripo.mjs');
     const creative = () => providedCreative ?? import('../creative.mjs');
@@ -164,23 +381,29 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         await persist(storage);
     }
 
-    async function view({ summary = false } = {}) {
-        const { project, jobs, versions, revision, undo, redo } = storage;
-        const tripoConfigured = typeof providedTripo?.configured === 'function'
-            ? await providedTripo.configured({ dataDir: directory })
-            : await configured(directory).catch(() => false);
-        const publicProject = summary ? { ...project, models: project.models.map(({ project: modelProject, ...model }) => {
+    function summarize(state) {
+        const project = state.project;
+        const models = project.models.map(({ project: modelProject, ...model }) => {
             const { assets, sources, ...details } = modelProject;
             return { ...model, project: { ...details, assets: assets.map(({ cells, ...asset }) => {
                 if (!cellCounts.has(cells)) cellCounts.set(cells, Object.keys(cells).length);
                 return { ...asset, cellCount: cellCounts.get(cells) };
             }) } };
-        }) } : project;
-        return {
-            revision, project: publicProject, jobs: jobs.map(({ input, ...job }) => job),
+        });
+        return { ...state, project: { ...project, models } };
+    }
+
+    async function view({ summary = false } = {}) {
+        const { project, jobs, versions, revision, undo, redo } = storage;
+        const tripoConfigured = typeof providedTripo?.configured === 'function'
+            ? await providedTripo.configured({ dataDir: directory })
+            : await configured(directory).catch(() => false);
+        const state = {
+            revision, activeBoardId: activeBoardId(), project, jobs: jobs.map(({ input, ...job }) => job),
             versions: versions.map(({ project, ...version }) => version),
             canUndo: Boolean(undo.length), canRedo: Boolean(redo.length), setup: { tripoConfigured },
         };
+        return summary ? summarize(state) : state;
     }
 
     function exclusive(callback) {
@@ -210,12 +433,28 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         return { state, result };
     }
 
-    function changeProject(draft, callback) {
-        draft.undo.push(draft.project);
+    function changeProject(draft, callback, record = true) {
+        if (record) draft.undo.push(draft.project);
         const { models, ...project } = draft.project;
         draft.project = { ...structuredClone(project), models: models.map(({ project, ...model }) => ({ ...structuredClone(model), project })) };
-        draft.redo = [];
+        if (record) draft.redo = [];
         return callback(draft.project);
+    }
+
+    function restoreWorkflows(draft) {
+        const terminal = new Map(draft.jobs.filter(({ status }) => ['succeeded', 'failed', 'cancelled'].includes(status)).map((job) => [job.id, job]));
+        const stale = draft.project.boards.flatMap((board) => board.nodes.flatMap((node) => {
+            const workflow = node.metadata?.workflow;
+            const job = workflow && terminal.get(workflow.jobId);
+            return job && ['queued', 'running'].includes(workflow.status) ? [{ boardId: board.id, nodeId: node.id, job }] : [];
+        }));
+        if (!stale.length) return;
+        changeProject(draft, (project) => {
+            for (const { boardId, nodeId, job } of stale) {
+                if (job.status === 'succeeded') reduceProject(project, { type: 'board.node.remove', boardId, nodeId });
+                else updateWorkflowNode(project, job, job.status);
+            }
+        }, false);
     }
 
     async function saveResource(draft, entry) {
@@ -254,15 +493,19 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         }));
     }
 
-    function enqueue(draft, kind, input, { taskId, requestId } = {}) {
+    function enqueue(draft, kind, input, { taskId, requestId, previous } = {}) {
         if (requestId !== undefined) {
             required(requestId, 'request ID');
             const existing = draft.jobs.find((job) => job.kind === kind && job.requestId === requestId);
-            if (existing) return { jobId: existing.id };
+            if (existing) return receipt(existing);
         }
-        const job = { id: randomUUID(), kind, input, taskId, requestId, status: 'queued', progress: 0, createdAt: timestamp(), updatedAt: timestamp() };
+        const job = { id: randomUUID(), kind, name: input.name, input, taskId, requestId, status: 'queued', progress: 0, createdAt: timestamp(), updatedAt: timestamp() };
+        if ((kind === 'voxel' || kind === 'tripo' && !input.operation) && draft.project.boards.some(({ id }) => id === input.boardId)) {
+            job.boardId = input.boardId;
+            changeProject(draft, (project) => startWorkflow(project, job, previous), !previous);
+        }
         draft.jobs.push(job);
-        return { jobId: job.id };
+        return receipt(job);
     }
 
     function jobUpdate(id, callback) {
@@ -292,15 +535,21 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                     ? await providedGeometry.voxelize({ ...input, files: sources, signal, progress })
                     : await workerVoxelize({ ...input, files: sources }, signal, progress);
                 await jobUpdate(id, (job, draft) => {
+                    let linkedNode;
                     const model = changeProject(draft, (project) => {
                         const model = addModel(project, result.project, input.name, id);
+                        model.sourceAssetIds = input.assetIds;
                         const director = project.directorProjects?.find(d => d.id === input.directorId);
                         if (director && (!input.objectId || director.project.objects.some(o => o.id === input.objectId))) {
                             attachVoxel(project, { ...input, modelId:model.id, sourceAssetIds:input.assetIds });
                         }
+                        linkedNode = updateWorkflowNode(project, job, 'succeeded', {
+                            fangjingModelId: model.id, content: `/api/models/${model.id}/preview.glb`, mimeType: 'model/gltf-binary',
+                        });
                         return model;
                     });
-                    Object.assign(job, { status: 'succeeded', progress: 1, warnings: result.warnings ?? [], modelId: model.id, result: { modelId: model.id } });
+                    const nodeIds = linkedNode ? [linkedNode] : [];
+                    Object.assign(job, { status: 'succeeded', progress: 1, warnings: result.warnings ?? [], modelId: model.id, nodeIds, result: { modelId: model.id, nodeIds, ...(linkedNode && { resultNodeId: linkedNode }) } });
                 });
                 return;
             }
@@ -317,23 +566,43 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
             const outputs = Array.isArray(result) ? result : result.outputs ?? [result];
             await jobUpdate(id, async (job, draft) => {
                 const resources = [];
-                for (const file of outputs) resources.push(await saveResource(draft, file));
-                const nodeIds = changeProject(draft, (project) => resources.map((resource, index) => {
-                    const output = outputs[index];
-                    const asset = addAsset(project, resource, output.metadata);
-                    const modelArtifact = !output.metadata?.model3dTaskKind || ['model/gltf-binary', 'application/x-fbx'].includes(output.mime);
-                    const nodeType = kind === 'tripo' ? (modelArtifact ? 'model3d' : 'file') : input.kind;
-                    const text = nodeType === 'text' ? Buffer.from(output.bytes).toString('utf8') : undefined;
-                    return attachGeneratedAsset(project, input, nodeType, asset, text);
-                }).filter(Boolean));
+                const title = kind === 'tripo' ? input.name || tripoTitle(input, [], null) : null;
+                for (const [index, file] of outputs.entries()) {
+                    resources.push(await saveResource(draft, title ? { ...file, name: tripoFilename(title, file, index, outputs.length) } : file));
+                }
+                const nodeIds = changeProject(draft, (project) => {
+                    const assets = resources.map((resource, index) => addAsset(project, resource, job.resultNodeId
+                        ? { ...outputs[index].metadata, jobId: id, operation: workflowOperation(kind, input), sourceAssetIds: input.assetIds, resultNodeId: job.resultNodeId }
+                        : outputs[index].metadata));
+                    if (job.resultNodeId) {
+                        const model = assets.find((asset) => ['model/gltf-binary', 'application/x-fbx', 'model/fbx'].includes(asset.mime));
+                        if (!model) fail('Tripo did not return a previewable model', 502);
+                        const nodeId = updateWorkflowNode(project, job, 'succeeded', {
+                            content: model.url, resourceId: model.id, mimeType: model.mime, bytes: model.size,
+                            model3dSourceTaskId: job.taskId, model3dTaskKind: input.assetIds?.length > 1 ? 'multiview' : 'generate',
+                            prompt: input.prompt, generatedAssetIds: assets.map(({ id }) => id),
+                        });
+                        return nodeId ? [nodeId] : [];
+                    }
+                    return assets.map((asset, index) => {
+                        const output = outputs[index];
+                        const modelArtifact = !output.metadata?.model3dTaskKind || ['model/gltf-binary', 'application/x-fbx'].includes(output.mime);
+                        const nodeType = kind === 'tripo' ? (modelArtifact ? 'model3d' : 'file') : input.kind;
+                        const text = nodeType === 'text' ? Buffer.from(output.bytes).toString('utf8') : undefined;
+                        return attachGeneratedAsset(project, input, nodeType, asset, text);
+                    }).filter(Boolean);
+                });
                 const assetIds = resources.map(({ id }) => id);
                 const resultMetadata = input.operation === 'animations/rig-check'
                     ? { riggable: outputs[0].metadata.riggable, rigType: outputs[0].metadata.rigType }
                     : {};
-                Object.assign(job, { status: 'succeeded', progress: 1, assetIds, nodeIds, result: { assetIds, nodeIds, ...resultMetadata } });
+                Object.assign(job, { status: 'succeeded', progress: 1, assetIds, nodeIds, result: { assetIds, nodeIds, ...(job.resultNodeId && nodeIds[0] && { resultNodeId: nodeIds[0] }), ...resultMetadata } });
             });
         } catch (error) {
-            await jobUpdate(id, (job) => Object.assign(job, { status: 'failed', error: error.message || String(error) }));
+            await jobUpdate(id, (job, draft) => {
+                Object.assign(job, { status: 'failed', error: error.message || String(error) });
+                if (job.resultNodeId) changeProject(draft, (project) => updateWorkflowNode(project, job, 'failed'), false);
+            });
         }
     }
 
@@ -348,6 +617,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
             const { result: job } = await commit((draft) => {
                 const job = lookup(draft.jobs, queued.id, 'Job');
                 Object.assign(job, { status: 'running', updatedAt: timestamp() });
+                if (job.resultNodeId) changeProject(draft, (project) => updateWorkflowNode(project, job, 'running'), false);
                 return job;
             });
             const controller = new AbortController();
@@ -360,11 +630,17 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     }
 
     function resource(id) {
-        return { ...lookup(storage.resources, id, 'Resource'), path: join(resourceDirectory, id) };
+        const stored = lookup(storage.resources, id, 'Resource');
+        const asset = storage.project.assets.find((entry) => entry.id === id);
+        return { ...stored, name: asset?.name ?? stored.name, path: join(resourceDirectory, id) };
     }
 
     async function dispatch(action, { origin } = {}) {
         if (!actionTypes.includes(action?.type)) fail('Unknown action');
+        if (!action.boardId && (action.type === 'voxel.submit' || (action.type === 'tripo.submit' && !action.operation))) {
+            const boardId = activeBoardId();
+            if (boardId) action = { ...action, boardId };
+        }
         if (action.type === 'native.bambu.open') {
             if (!origin) fail('Local HTTP origin required');
             return { state: await view(), result: bambuLink(resource(action.resourceId), origin) };
@@ -390,12 +666,22 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                     const existing = draft.project.boards.find(({ id }) => id === action.boardId);
                     if (existing) return existing;
                 }
+                if (action.type === 'board.node.upsert' && action.ifMissing) {
+                    const board = draft.project.boards.find(({ id }) => id === action.boardId);
+                    if (board?.nodes.some(({ id }) => id === action.node?.id)) return board;
+                    return changeProject(draft, (project) => {
+                        if (!board) reduceProject(project, { type: 'board.update', boardId: action.boardId, name: action.boardName || '画布' });
+                        return reduceProject(project, action);
+                    });
+                }
                 if (projectActionTypes.includes(action.type)) return changeProject(draft, (project) => {
                     const result = reduceProject(project, action);
                     if (action.type.startsWith('scene.') || action.instanceId) reflectScenes(project);
                     return result;
                 });
                 switch (action.type) {
+                    case 'asset.rename': return changeProject(draft, (project) => renameAsset(project, action));
+                    case 'model.editVersion': return changeProject(draft, (project) => editModelVersion(project, action));
                     case 'director.voxel.attach':
                         return changeProject(draft, project => attachVoxel(project, action));
                     case 'director.save':
@@ -441,16 +727,18 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         return { assetIds: imported.map(({ asset }) => asset.id), modelIds };
                     }
                     case 'voxel.submit': {
-                        const { assetIds, name, resolution, mode } = action;
+                        const { assetIds, boardId, nodeId, sourceNodeId, deskNodeId, requestId, resolution, mode } = action;
                         if (!Array.isArray(assetIds) || !assetIds.length) fail('Expected source asset IDs');
-                        assetIds.forEach((id) => lookup(draft.project.assets, id, 'Source asset'));
+                        const sourceAssets = assetIds.map((id) => lookup(draft.project.assets, id, 'Source asset'));
                         if (![32, 64, 128, 256, 512].includes(resolution) || !['shell', 'solid'].includes(mode)) fail('Invalid voxel resolution or mode');
                         const { directorId, objectId } = action;
                         if (objectId || directorId) {
                             const director = lookup(draft.project.directorProjects ?? [], directorId, 'Director');
                             if (objectId) lookup(director.project.objects, objectId, 'Director object');
                         }
-                        return enqueue(draft, 'voxel', { assetIds, name, resolution, mode, directorId, objectId });
+                        const source = sourceAssets.find(({ name }) => /\.(glb|obj)$/i.test(name));
+                        const name = action.name === undefined ? assetTitle(source?.name) || undefined : required(action.name, 'name');
+                        return enqueue(draft, 'voxel', { assetIds, name, resolution, mode, directorId, objectId, boardId, nodeId, sourceNodeId, deskNodeId }, { requestId });
                     }
                     case 'tripo.submit': {
                         const { type, expectedRevision, requestId, prompt, assetId, views, assetIds = [], ...options } = action;
@@ -464,7 +752,11 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         const animation = prepareTripoAnimation(options, files);
                         if (!animation && !ids.length && (typeof prompt !== 'string' || !prompt.trim())) fail('Expected prompt or reference asset');
                         const directions = entries.length ? entries.map(([view]) => view) : views;
-                        return enqueue(draft, 'tripo', { ...options, prompt, assetId, views: directions, assetIds: ids }, { requestId });
+                        const board = draft.project.boards.find(({ id }) => id === options.boardId);
+                        const node = board?.nodes.find(({ id }) => id === options.nodeId);
+                        const source = draft.project.assets.find(({ metadata }) => metadata?.taskId && metadata.taskId === (options.input ?? options.parameters?.input));
+                        const name = tripoTitle({ ...options, prompt }, source ? [source, ...files] : files, node);
+                        return enqueue(draft, 'tripo', { ...options, name, prompt, assetId, views: directions, assetIds: ids }, { requestId });
                     }
                     case 'creative.submit': {
                         const { type, expectedRevision, assetId, assetIds = [], ...options } = action;
@@ -479,13 +771,17 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         const job = lookup(draft.jobs, action.jobId, 'Job');
                         if (!['queued', 'running'].includes(job.status)) fail('Job has already ended', 409);
                         Object.assign(job, { status: 'cancelled', updatedAt: timestamp() });
-                        return { jobId: job.id };
+                        if (job.resultNodeId) changeProject(draft, (project) => updateWorkflowNode(project, job, 'cancelled'), false);
+                        return receipt(job);
                     }
                     case 'job.retry': {
                         const job = lookup(draft.jobs, action.jobId, 'Job');
                         if (!['failed', 'cancelled'].includes(job.status)) fail('Only failed or cancelled jobs can be retried', 409);
                         if (job.submissionStarted && !job.taskId) fail('Tripo submission outcome is unknown. Check the provider before submitting again.', 409);
-                        return enqueue(draft, job.kind, job.input, { taskId: job.taskId });
+                        if (job.retryJobId) return receipt(lookup(draft.jobs, job.retryJobId, 'Job'));
+                        const retried = enqueue(draft, job.kind, job.input, { taskId: job.taskId, previous: job });
+                        job.retryJobId = retried.jobId;
+                        return retried;
                     }
                     case 'director.export':
                     case 'model.export':
@@ -508,6 +804,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         if (!snapshot) fail(`No action to ${key}`, 409);
                         draft[key === 'undo' ? 'redo' : 'undo'].push(draft.project);
                         draft.project = snapshot;
+                        restoreWorkflows(draft);
                         return true;
                     }
                     case 'version.save': {
@@ -520,6 +817,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                         draft.undo.push(draft.project);
                         draft.redo = [];
                         draft.project = version.project;
+                        restoreWorkflows(draft);
                         return { id: version.id };
                     }
                 }
@@ -527,7 +825,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         });
         if (action.type === 'job.cancel') active.get(action.jobId)?.abort();
         schedule();
-        return response;
+        return action.type === 'model.editVersion' && action.resultOnly === true ? { result: response.result } : response;
     }
 
     if (storage.jobs.some(({ status }) => status === 'running')) {
@@ -546,7 +844,9 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
             return { ...asset, kind, url: asset.url ?? `/api/resources/${asset.resourceId ?? asset.id}` };
         });
         for (const model of storage.project.models) {
-            if (!model.instanceId) items.push({ id: model.id, kind: 'voxel', name: model.name, modelId: model.id, mime: 'model/gltf-binary', url: `/api/models/${model.id}/preview.glb`, createdAt: model.createdAt });
+            if (!model.instanceId && !model.privateToCanvasNode) items.push({ id: model.id, kind: 'voxel', name: model.name, modelId: model.id, mime: 'model/gltf-binary', url: `/api/models/${model.id}/preview.glb`, createdAt: model.createdAt,
+                ...(model.jobId && { metadata: { jobId: model.jobId, operation: 'voxelize', sourceAssetIds: model.sourceAssetIds } }),
+            });
         }
         const placedDirectors = new Set(storage.project.boards.flatMap(({ nodes }) => nodes.filter((node) => node.type === 'director-desk').map((node) => node.metadata?.fangjingDirectorId ?? node.id)));
         for (const scene of storage.project.scenes) {
@@ -558,7 +858,17 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     function preview(id) {
         const { project } = lookup(storage.project.models, id, 'Model');
         if (!modelPreviews.has(project)) {
-            const task = Promise.resolve(geometry()).then((engine) => engine.exportProject(project, 'glb'));
+            const task = previewQueue.then(() => {
+                if (providedGeometry) return providedGeometry.exportProject(project, 'glb');
+                return new Promise((resolve, reject) => {
+                    const path = join(modelDirectory, modelFiles.get(project) + '.json');
+                    const worker = new Worker(new URL('./preview-worker.mjs', import.meta.url), { workerData: path, execArgv: [] });
+                    worker.once('message', resolve);
+                    worker.once('error', reject);
+                    worker.once('exit', code => { if (code !== 0) reject(Error('Preview worker exited: ' + code)); });
+                });
+            });
+            previewQueue = task.then(() => {}, () => {});
             modelPreviews.set(project, task);
             task.catch(() => modelPreviews.delete(project));
         }
@@ -566,8 +876,9 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
     }
 
     return {
-        events, view, dispatch, library, preview,
+        events, view, dispatch, library, preview, trackCanvas, summarize,
         resource,
+        previewRevision: id => modelFiles.get(lookup(storage.project.models, id, 'Model').project),
         model: (id) => lookup(storage.project.models, id, 'Model'),
         document: (id) => lookup(storage.project.documents, id, 'Document'),
         director: (id) => lookup(storage.project.directorProjects ?? [], id, 'Director project'),

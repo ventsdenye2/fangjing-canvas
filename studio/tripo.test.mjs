@@ -100,6 +100,7 @@ test('overseas v3 rig check, local-model rigging and retarget write back only th
   assert.equal((await model()).metadata.model3dSourceTaskId, 'rig-task');
   assert.equal((await model()).metadata.model3dTaskKind, 'rig');
   assert.equal((await model()).metadata.model3dRigType, 'biped');
+  assert.equal((await model()).title, 'Original');
   const fbx = await fetch(`${origin}/api/resources/${rig.assetIds[0]}`);
   assert.equal(fbx.headers.get('content-type'), 'application/x-fbx');
   assert.match(fbx.headers.get('content-disposition'), /\.fbx$/);
@@ -110,6 +111,8 @@ test('overseas v3 rig check, local-model rigging and retarget write back only th
   assert.equal((await model()).metadata.prompt, 'original prompt');
   const final = await state();
   assert.equal(final.project.boards[0].nodes.length, 1);
+  assert.equal(final.project.assets.find(({id}) => id === rig.assetIds[0]).name, 'original · 绑定模型.fbx');
+  assert.equal(final.project.assets.find(({id}) => id === animated.assetIds[0]).name, 'original · 绑定模型 · 动画模型.glb');
   assert.deepEqual(final.project.assets.find(({id}) => id === animated.assetIds[0]).metadata.animations, ['preset:idle','preset:walk']);
   const glb = await fetch(`${origin}/api/resources/${animated.assetIds[0]}`);
   assert.equal(glb.headers.get('content-type'), 'model/gltf-binary');

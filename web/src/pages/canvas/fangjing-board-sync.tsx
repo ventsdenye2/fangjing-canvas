@@ -34,7 +34,7 @@ export function FangjingCanvasProject() {
     useEffect(() => {
         if (!hydrated || local) return;
         let active = true;
-        void fjRequest<FjState>("/api/state")
+        void fjRequest<FjState>("/api/state?summary=1")
             .then((state) => {
                 if (!active) return;
                 const board = state.project.boards.find((item) => item.id === id);
@@ -62,7 +62,7 @@ function resourceUrl(key?: string, current = "") {
     return current.startsWith("blob:") || !current ? (key && resourceUrls.get(key)) || "" : current;
 }
 
-function pendingMedia(project: CanvasProject) {
+function pendingMedia(project: Pick<CanvasProject, "nodes">) {
     const pending = new Map<string, { name: string; mime?: string }>();
     function add(key: string | undefined, content: string | undefined, name: string, mime?: string) {
         if (key && !resourceUrl(key, content)) pending.set(key, { name, mime });
@@ -88,16 +88,24 @@ async function persistMedia(pending: ReturnType<typeof pendingMedia>) {
     }
 }
 
+function portableNode(node: CanvasProject["nodes"][number]): CanvasProject["nodes"][number] {
+    if (!node.metadata) return node;
+    const metadata = { ...node.metadata };
+    metadata.content = resourceUrl(metadata.storageKey, metadata.content) || undefined;
+    metadata.model3dPreview = resourceUrl(metadata.model3dPreviewKey, metadata.model3dPreview) || undefined;
+    if (metadata.images) metadata.images = metadata.images.map((image) => ({ ...image, content: resourceUrl(image.storageKey, image.content) }));
+    if (metadata.generatedOutput) metadata.generatedOutput = portableNode(metadata.generatedOutput);
+    return { ...node, metadata };
+}
+
+export async function ensureFangjingSource(boardId: string, node: CanvasProject["nodes"][number]) {
+    const boardName = useCanvasStore.getState().openProject(boardId)?.title || "无限画布";
+    await persistMedia(pendingMedia({ nodes: [node] }));
+    const { state } = await fjAction("board.node.upsert", { boardId, boardName, node: portableNode(node), ifMissing: true });
+    return state.project.boards.find(({ id }) => id === boardId);
+}
+
 function graph(project: CanvasProject) {
-    function portableNode(node: CanvasProject["nodes"][number]): CanvasProject["nodes"][number] {
-        if (!node.metadata) return node;
-        const metadata = { ...node.metadata };
-        metadata.content = resourceUrl(metadata.storageKey, metadata.content) || undefined;
-        metadata.model3dPreview = resourceUrl(metadata.model3dPreviewKey, metadata.model3dPreview) || undefined;
-        if (metadata.images) metadata.images = metadata.images.map((image) => ({ ...image, content: resourceUrl(image.storageKey, image.content) }));
-        if (metadata.generatedOutput) metadata.generatedOutput = portableNode(metadata.generatedOutput);
-        return { ...node, metadata };
-    }
     return { name: project.title, nodes: project.nodes.map(portableNode), edges: project.connections, viewport: project.viewport };
 }
 
@@ -132,6 +140,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
         if (!projectLoaded || !projectId) return;
         let lastRevision = -1;
         let acknowledged: Graph | undefined;
+        let initialBoardMissing = false;
         let sent = false;
         let ready = false;
         let applying = false;
@@ -150,7 +159,9 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
                 if (pending.size) await persistMedia(pending);
                 const payload = graph(project);
                 if (signature(payload) === signature(acknowledged)) return;
-                const { state } = await fjAction(acknowledged ? "board.patch" : "board.update", { boardId: projectId, ...(acknowledged ? delta(acknowledged, payload) : payload) });
+                if (!acknowledged) await fjAction("board.update", { boardId: projectId, name: payload.name });
+                const initial = { name: payload.name, viewport: payload.viewport, nodes: { upsert: payload.nodes }, edges: { upsert: payload.edges } };
+                const { state } = await fjAction("board.patch", { boardId: projectId, ...(acknowledged ? delta(acknowledged, payload) : initial) });
                 acknowledged = payload;
                 if (!queuedRemote || queuedRemote.revision < state.revision) queuedRemote = state;
                 if (active) setProblem("");
@@ -183,6 +194,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
             ready = true;
             const board = state.project.boards.find(({ id }) => id === projectId);
             if (!board) {
+                if (!acknowledged) initialBoardMissing = true;
                 schedule();
                 return;
             }
@@ -190,7 +202,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
             const remoteGraph = graph(remote);
             if (signature(remoteGraph) === signature(acknowledged)) return;
             const localGraph = graph(local);
-            const pending = acknowledged ? delta(acknowledged, localGraph) : undefined;
+            const pending = acknowledged ? delta(acknowledged, localGraph) : initialBoardMissing ? delta({ ...localGraph, nodes: [], edges: [] }, localGraph) : undefined;
             acknowledged = remoteGraph;
             const next = { ...remote, title: pending?.name ?? remote.title, viewport: pending?.viewport ?? remote.viewport, nodes: merge(remote.nodes, pending?.nodes), connections: merge(remote.connections, pending?.edges) };
             if (signature(graph(next)) === signature(localGraph)) return;
@@ -222,6 +234,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
                 setOnline(connected);
                 if (connected) schedule();
             },
+            projectId,
         );
         const unsubscribe = useCanvasStore.subscribe((state, previous) => {
             if (nested || applying) return;

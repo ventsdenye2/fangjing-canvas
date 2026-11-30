@@ -16,6 +16,9 @@ test('MCP client creates, edits, renders and exports a voxel model without a das
  try{
  const transport=new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL('./mcp.mjs',import.meta.url))],env:{...process.env,FANGJING_PORT:port}});
  await client.connect(transport);
+ const manifest = JSON.parse(await readFile(new URL('../plugins/fangjing-canvas/.codex-plugin/plugin.json', import.meta.url), 'utf8'));
+ assert.equal(client.getServerVersion().version, manifest.version);
+ assert.match(client.getInstructions(),/descriptive asset title/);
  const call=async(name,args={})=>{const out=await client.callTool({name,arguments:args});assert.ok(!out.isError,JSON.stringify(out.content));return out.content;};
  const data=async(name,args)=>JSON.parse((await call(name,args))[0].text);
  const action=async(type,args)=> (await data('studio_action',{type,args})).result;
@@ -26,6 +29,9 @@ test('MCP client creates, edits, renders and exports a voxel model without a das
  assert.ok((await readFile(join(dir,'tripo.private.json'),'utf8')).includes(key));
  const source=join(dir,'tile.obj');await writeFile(source,'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n');
  const imported=await data('studio_import',{paths:[source]});
+ const renamed=await action('asset.rename',{assetId:imported.result.assetIds[0],name:'Triangle mesh'});
+ assert.equal(renamed.name,'Triangle mesh.obj');
+ assert.ok((await data('studio_library')).items.some(item=>item.id===renamed.assetId&&item.name===renamed.name));
  await action('voxel.submit',{assetIds:imported.result.assetIds,resolution:32,mode:'shell'});
  let state;
  for(let i=0;i<120;i++){state=await data('studio_inspect');if(state.project.models.length)break;await delay(100);}

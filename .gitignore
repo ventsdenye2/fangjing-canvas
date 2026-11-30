@@ -17,6 +17,7 @@ web/dist
 **/dist
 web/public/plugins
 web/public/director-desk
+web/public/voxel-editor
 plugins/canvas/*/dist
 plugins/canvas/*/node_modules
 web/public/plugins

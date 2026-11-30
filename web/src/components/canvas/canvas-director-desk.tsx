@@ -86,6 +86,7 @@ export function CanvasDirectorDeskNodeContent({ node }: { node: CanvasNodeData }
 }
 
 export function CanvasDirectorDeskOverlay({
+    boardId,
     node,
     nodes,
     connections,
@@ -93,6 +94,7 @@ export function CanvasDirectorDeskOverlay({
     onCreateImageNode,
     onUpdateNodeMetadata,
 }: {
+    boardId: string;
     node: CanvasNodeData;
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
@@ -105,7 +107,7 @@ export function CanvasDirectorDeskOverlay({
     const iframeRef = useRef<HTMLIFrameElement>(null);
     const [ready, setReady] = useState(false);
     // The iframe URL is fixed for the overlay's lifetime; changing it would reload the desk.
-    const [src] = useState(() => `${DIRECTOR_DESK_URL}?${new URLSearchParams({ instanceId: node.id, directorId: (node.metadata as { fangjingDirectorId?: string })?.fangjingDirectorId || node.id, theme })}`);
+    const [src] = useState(() => `${DIRECTOR_DESK_URL}?${new URLSearchParams({ instanceId: node.id, directorId: node.metadata?.fangjingDirectorId || node.id, boardId, theme })}`);
     const latest = useRef({ node, nodes, onClose, onCreateImageNode, onUpdateNodeMetadata });
     latest.current = { node, nodes, onClose, onCreateImageNode, onUpdateNodeMetadata };
 

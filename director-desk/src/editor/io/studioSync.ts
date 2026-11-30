@@ -44,7 +44,7 @@ export function createStudioSync(ready: Promise<void>, report: (state: StudioSyn
   }
 
   async function action<T>(body: object) {
-    const response = await fetch("/api/actions", {
+    const response = await fetch("/api/actions?summary=1", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: abort.signal,
     });
     if (response.status === 409) {

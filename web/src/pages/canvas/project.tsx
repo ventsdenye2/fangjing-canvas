@@ -70,7 +70,7 @@ import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/compon
 import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, flattenGenerationInputs, hydrateNodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import { CanvasSelectionToolbar } from "@/components/canvas/canvas-selection-toolbar";
-import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
+import { CANVAS_OVERSCAN_PX, InfiniteCanvas } from "@/components/canvas/infinite-canvas";
 import { Minimap } from "@/components/canvas/canvas-mini-map";
 import { CanvasNode } from "@/components/canvas/canvas-node";
 import { CanvasModel3dViewer } from "@/components/canvas/canvas-model3d-viewer";
@@ -93,7 +93,7 @@ import { BUILTIN_MULTIVIEW_VIEWS, multiviewDelay, multiviewPrompt, retryAfterSec
 import { splitModel3dParts } from "@/lib/canvas/canvas-model3d-parts";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, buildModel3dGenerationMetadata, createCanvasNode, imageMetadata, model3dMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
-import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, getConnectionTargetAnchor, getGroupWrapRect, nearestViewHandle, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, getConnectionEndpoint, getConnectionTargetAnchor, getGroupWrapRect, nearestViewHandle, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
 import {
     assignMultiviewViews,
     nodesWithSocketViews,
@@ -126,10 +126,12 @@ import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-mana
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { fjAction, fjRequest, importFangjingFiles, type TripoSettings } from "@/services/api/fangjing";
-import { resolveStudioAnimationInput, runStudioAnimation } from "@/services/api/model3d-studio";
+import { publishLibraryBlob } from "@/services/api/project-library";
+import { resolveStudioAnimationInput, resolveStudioModelResource, runStudioAnimation } from "@/services/api/model3d-studio";
 import { FangjingTripoSettings } from "@/components/canvas/fangjing-tripo-settings";
+import { CanvasVoxelEditorModal } from "@/components/canvas/canvas-voxel-editor-modal";
 import { useFangjingHost } from "@/hooks/use-fangjing-host";
-import { useFangjingBoardSync } from "./fangjing-board-sync";
+import { ensureFangjingSource, useFangjingBoardSync } from "./fangjing-board-sync";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
 import {
     CanvasNodeType,
@@ -203,6 +205,10 @@ function applyGeneratedVideo(item: CanvasNodeData, video: UploadedFile, extra: C
 let initialTripoSettingsChecked = false;
 const tripoSetupPromptSessionKey = "fangjing:tripo-prompt-shown";
 
+function hasPendingModelOutput(nodes: CanvasNodeData[], sourceId: string, kind: "voxel" | "tripo") {
+    return nodes.some(({ metadata }) => metadata?.workflow?.kind === kind && (metadata.workflow.sourceNodeId === sourceId || metadata.workflow.sourceNodeIds?.includes(sourceId)) && (metadata.workflow.status === "queued" || metadata.workflow.status === "running"));
+}
+
 export default function CanvasPage() {
     const [mounted, setMounted] = useState(false);
 
@@ -224,6 +230,7 @@ function InfiniteCanvasPage() {
     const studioHost = useFangjingHost();
     const [tripoSettingsOpen, setTripoSettingsOpen] = useState(false);
     const pendingTripo = useRef<(() => Promise<void>) | null>(null);
+    const localModelSubmissions = useRef(new Set<string>());
     const { message, modal } = App.useApp();
     const { t } = useTranslation();
     // Subscribe to the registry version so plugin registration changes rerender the canvas.
@@ -253,6 +260,7 @@ function InfiniteCanvasPage() {
     const historyPausedRef = useRef(false);
     const didInitialCenterRef = useRef(false);
     const rafRef = useRef<number | null>(null);
+    const latestDragPoint = useRef<{ x: number; y: number; altKey: boolean } | null>(null);
     const nodeDraggingRef = useRef(false);
     const dragRef = useRef<{
         isDraggingNode: boolean;
@@ -261,14 +269,12 @@ function InfiniteCanvasPage() {
         startY: number;
         initialSelectedNodes: { id: string; x: number; y: number }[];
         // Extra offset the last move snapped by; drag end reuses it so releasing keeps the aligned position.
-        snapOffset: { x: number; y: number };
     }>({
         isDraggingNode: false,
         hasMoved: false,
         startX: 0,
         startY: 0,
         initialSelectedNodes: [],
-        snapOffset: { x: 0, y: 0 },
     });
 
     const config = useConfigStore((state) => state.config);
@@ -328,11 +334,33 @@ function InfiniteCanvasPage() {
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [decomposeNodeId, setDecomposeNodeId] = useState<string | null>(null);
     const [model3dOpTarget, setModel3dOpTarget] = useState<{ nodeId: string; op: Model3dOpId } | null>(null);
+    const [voxelTarget, setVoxelTarget] = useState<CanvasNodeData | null>(null);
+    const [voxelResolution, setVoxelResolution] = useState(64);
+    const [voxelMode, setVoxelMode] = useState("shell");
+    const [submittingVoxel, setSubmittingVoxel] = useState(false);
+    const [voxelAttachments, setVoxelAttachments] = useState<File[]>([]);
+    async function submitVoxelConversion() {
+        if (!voxelTarget || submittingVoxel) return;
+        setSubmittingVoxel(true);
+        try {
+            const assetId = await resolveStudioModelResource(voxelTarget, new AbortController().signal);
+            const companionIds = voxelAttachments.length ? (await importFangjingFiles(voxelAttachments)).result.assetIds : [];
+            const board = await ensureFangjingSource(projectId, voxelTarget);
+            if (board && hasPendingModelOutput(board.nodes, voxelTarget.id, "voxel")) throw new Error("此模型已有正在进行的本地体素转换");
+            await fjAction("voxel.submit", { boardId: projectId, nodeId: voxelTarget.id, requestId: crypto.randomUUID(), assetIds: [assetId, ...companionIds], resolution: voxelResolution, mode: voxelMode, name: voxelTarget.title });
+            setVoxelTarget(null);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "无法提交体素转换");
+        } finally {
+            setSubmittingVoxel(false);
+        }
+    }
     const [model3dTextureNodeId, setModel3dTextureNodeId] = useState<string | null>(null);
     const [multiviewEditNodeId, setMultiviewEditNodeId] = useState<string | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
     const [previewImageId, setPreviewImageId] = useState<string | null>(null);
     const [previewModel3dNodeId, setPreviewModel3dNodeId] = useState<string | null>(null);
+    const [voxelEditingNode, setVoxelEditingNode] = useState<CanvasNodeData | null>(null);
     const [previewDirectorDeskNodeId, setPreviewDirectorDeskNodeId] = useState<string | null>(null);
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
@@ -1395,20 +1423,28 @@ function InfiniteCanvasPage() {
         [screenToCanvas],
     );
 
-    const visibleNodes = useMemo(() => {
-        const padding = 280;
-        const rect = containerRef.current?.getBoundingClientRect();
-        const width = rect?.width || size.width;
-        const height = rect?.height || size.height;
-        const viewLeft = -viewport.x / viewport.k - padding;
-        const viewTop = -viewport.y / viewport.k - padding;
-        const viewRight = viewLeft + width / viewport.k + padding * 2;
-        const viewBottom = viewTop + height / viewport.k + padding * 2;
-
-        return nodes.filter((node) => node.position.x + node.width > viewLeft && node.position.x < viewRight && node.position.y + node.height > viewTop && node.position.y < viewBottom);
-    }, [nodes, size.height, size.width, viewport.k, viewport.x, viewport.y]);
+    const visibleWorld = useMemo(() => ({
+        left: (-viewport.x - CANVAS_OVERSCAN_PX) / viewport.k,
+        top: (-viewport.y - CANVAS_OVERSCAN_PX) / viewport.k,
+        right: (size.width - viewport.x + CANVAS_OVERSCAN_PX) / viewport.k,
+        bottom: (size.height - viewport.y + CANVAS_OVERSCAN_PX) / viewport.k,
+    }), [size.height, size.width, viewport.k, viewport.x, viewport.y]);
+    const visibleNodes = useMemo(() => nodes.filter(({ position, width, height }) =>
+        position.x + width > visibleWorld.left && position.x < visibleWorld.right && position.y + height > visibleWorld.top && position.y < visibleWorld.bottom,
+    ), [nodes, visibleWorld]);
 
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+    const visibleConnections = useMemo(() => connections.flatMap((connection) => {
+        const from = nodeById.get(connection.fromNodeId);
+        const to = nodeById.get(connection.toNodeId);
+        if (!from || !to) return [];
+        const start = getConnectionEndpoint(from, "source");
+        const end = getConnectionEndpoint(to, "target", connection.toHandle);
+        const bend = Math.max(Math.abs(end.x - start.x) * 0.5, 50);
+        // A cubic stays inside the bounds of its endpoints and control points, including a wire whose nodes are both offscreen.
+        if (Math.max(start.x + bend, end.x) < visibleWorld.left || Math.min(start.x, end.x - bend) > visibleWorld.right || Math.max(start.y, end.y) < visibleWorld.top || Math.min(start.y, end.y) > visibleWorld.bottom) return [];
+        return [{ connection, from, to }];
+    }), [connections, nodeById, visibleWorld]);
     // The toolbar follows a single selected node selected by click, creation, marquee, or keyboard.
     // It stays hidden for multi-selection and while isNodeDragging is true.
     const singleSelectedNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;
@@ -1433,14 +1469,23 @@ function InfiniteCanvasPage() {
     const canGroupSelection = canGroupSelectedNodes(selectedNodeIds, nodes);
     const canUngroupSelection = canUngroupSelectedNodes(selectedNodeIds, nodes);
     const activeNodeId = hasMultipleSelectedNodes ? null : hoveredNodeId || (selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null);
+    // Dragging updates node geometry each frame. Resource references, group membership, and list labels only
+    // need rebuilding when a node's identity or metadata changes, or once the gesture commits.
+    const describedNodesRef = useRef(nodes);
+    if (!isNodeDragging || describedNodesRef.current.length !== nodes.length || nodes.some((node, index) => {
+        const previous = describedNodesRef.current[index];
+        return node.id !== previous.id || node.type !== previous.type || node.title !== previous.title || node.metadata !== previous.metadata;
+    })) describedNodesRef.current = nodes;
+    const describedNodes = describedNodesRef.current;
+    const describedNodeById = useMemo(() => new Map(describedNodes.map((node) => [node.id, node])), [describedNodes]);
     const groupChildCountById = useMemo(() => {
         const map = new Map<string, number>();
-        nodes.forEach((node) => {
+        describedNodes.forEach((node) => {
             const groupId = node.metadata?.groupId;
             if (groupId) map.set(groupId, (map.get(groupId) || 0) + 1);
         });
         return map;
-    }, [nodes]);
+    }, [describedNodes]);
     const relatedHighlight = useMemo(() => {
         const nodeIds = new Set<string>();
         const connectionIds = new Set<string>();
@@ -1449,7 +1494,7 @@ function InfiniteCanvasPage() {
 
         const addNode = (nodeId: string) => {
             nodeIds.add(nodeId);
-            if (nodeById.get(nodeId)?.type === CanvasNodeType.Group) nodes.forEach((node) => node.metadata?.groupId === nodeId && nodeIds.add(node.id));
+            if (describedNodeById.get(nodeId)?.type === CanvasNodeType.Group) describedNodes.forEach((node) => node.metadata?.groupId === nodeId && nodeIds.add(node.id));
         };
         addNode(activeNodeId);
         connections.forEach((connection) => {
@@ -1460,29 +1505,29 @@ function InfiniteCanvasPage() {
         });
 
         return { nodeIds, connectionIds };
-    }, [activeNodeId, connections, nodeById, nodes]);
+    }, [activeNodeId, connections, describedNodeById, describedNodes]);
 
     const configInputsById = useMemo(() => {
         const map = new Map<string, NodeGenerationInput[]>();
-        nodes.forEach((node) => {
+        describedNodes.forEach((node) => {
             if (node.type !== CanvasNodeType.Config) return;
-            map.set(node.id, buildNodeGenerationInputs(node.id, nodes, connections));
+            map.set(node.id, buildNodeGenerationInputs(node.id, describedNodes, connections));
         });
         return map;
-    }, [connections, nodes]);
+    }, [connections, describedNodes]);
     /**
      * The config node feeding each node's parameters. A config node wired onward stops being a fan-in hub and becomes
      * a parameter source, so its values override the downstream node's own metadata on generate.
      */
     const parameterSourceByNodeId = useMemo(() => {
         const map = new Map<string, CanvasNodeData>();
-        nodes.forEach((node) => {
+        describedNodes.forEach((node) => {
             if (node.type === CanvasNodeType.Config) return;
-            const source = getParameterSourceNode(node.id, nodes, connections);
+            const source = getParameterSourceNode(node.id, describedNodes, connections);
             if (source) map.set(node.id, source);
         });
         return map;
-    }, [connections, nodes]);
+    }, [connections, describedNodes]);
     const parameterTargetCountById = useMemo(() => {
         const map = new Map<string, number>();
         parameterSourceByNodeId.forEach((source) => map.set(source.id, (map.get(source.id) || 0) + 1));
@@ -1490,20 +1535,20 @@ function InfiniteCanvasPage() {
     }, [parameterSourceByNodeId]);
     const mentionReferencesByNodeId = useMemo(() => {
         const map = new Map<string, ReturnType<typeof buildNodeMentionReferences>>();
-        nodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, nodes, connections)));
+        describedNodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, describedNodes, connections)));
         return map;
-    }, [connections, nodes]);
+    }, [connections, describedNodes]);
     const connectedNodesByNodeId = useMemo(() => {
         const map = new Map<string, CanvasNodeData[]>();
         connections.forEach((connection) => {
-            const source = nodeById.get(connection.fromNodeId);
+            const source = describedNodeById.get(connection.fromNodeId);
             if (!source) return;
             const connected = map.get(connection.toNodeId);
             if (connected) connected.push(source);
             else map.set(connection.toNodeId, [source]);
         });
         return map;
-    }, [connections, nodeById]);
+    }, [connections, describedNodeById]);
     /**
      * Which multiview angle each connection into a 3D node feeds, resolved through the same helper the request uses so
      * the labels cannot drift from what is actually sent. An image inside a group shares the group's single connection,
@@ -1511,12 +1556,12 @@ function InfiniteCanvasPage() {
      */
     const multiviewLabelsByConnectionId = useMemo(() => {
         const map = new Map<string, { items: Array<{ nodeId: string; title: string; view: MultiviewView }>; assignment: Array<{ nodeId: string; view: MultiviewView }> }>();
-        nodes.forEach((node) => {
+        describedNodes.forEach((node) => {
             if (node.type !== CanvasNodeType.Model3d) return;
-            const assignment = resolveMultiviewAssignment(node.id, nodes, connections);
+            const assignment = resolveMultiviewAssignment(node.id, describedNodes, connections);
             if (!assignment.length) return;
             assignment.forEach(({ nodeId, view }) => {
-                const imageNode = nodeById.get(nodeId);
+                const imageNode = describedNodeById.get(nodeId);
                 const groupId = imageNode?.metadata?.groupId;
                 const connection = connections.find((item) => item.toNodeId === node.id && (item.fromNodeId === nodeId || (groupId ? item.fromNodeId === groupId : false)));
                 if (!connection) return;
@@ -1527,7 +1572,7 @@ function InfiniteCanvasPage() {
             });
         });
         return map;
-    }, [connections, nodeById, nodes]);
+    }, [connections, describedNodeById, describedNodes]);
     const referenceConnectedNodeIds = useMemo(() => new Set([referencePickerNodeId, ...(referencePickerNodeId ? connectedNodesByNodeId.get(referencePickerNodeId)?.flatMap((node) => node.type === CanvasNodeType.Group ? [node.id, ...getGroupResourceNodes(node.id, nodes).map((child) => child.id)] : [node.id]) || [] : [])].filter((id): id is string => Boolean(id))), [connectedNodesByNodeId, nodes, referencePickerNodeId]);
     const { applyAgentOps } = useAgentBridge({
         projectId,
@@ -2039,38 +2084,52 @@ function InfiniteCanvasPage() {
             startX: event.clientX,
             startY: event.clientY,
             initialSelectedNodes: currentNodes.filter((node) => dragIds.has(node.id)).map((node) => ({ id: node.id, x: node.position.x, y: node.position.y })),
-            snapOffset: { x: 0, y: 0 },
         };
         historyPausedRef.current = true;
         nodeDraggingRef.current = true;
         setIsNodeDragging(true);
     }, []);
 
-    const finishNodeDrag = useCallback((clientX?: number, clientY?: number) => {
+    const previewNodeDrag = useCallback((x: number, y: number, altKey: boolean) => {
+        const currentViewport = viewportRef.current;
+        const drag = dragRef.current;
+        const initialById = new Map(drag.initialSelectedNodes.map((value) => [value.id, value]));
+        const draggedIds = new Set(initialById.keys());
+        const startNodes = nodesRef.current.map((node) => {
+            const original = initialById.get(node.id);
+            return original ? { ...node, position: { x: original.x, y: original.y } } : node;
+        });
+        const dx = (x - drag.startX) / currentViewport.k;
+        const dy = (y - drag.startY) / currentViewport.k;
+        const moving = altKey ? null : draggedRect(startNodes, draggedIds, dx, dy);
+        const snap = moving ? snapMovingRect(moving, startNodes, draggedIds, currentViewport.k) : { offset: { x: 0, y: 0 }, guides: [] };
+        const update = (nodes: CanvasNodeData[]) => nodes.map((node) => {
+            const first = initialById.get(node.id);
+            if (!first) return node;
+            const position = { x: first.x + dx + snap.offset.x, y: first.y + dy + snap.offset.y };
+            return node.position.x === position.x && node.position.y === position.y ? node : { ...node, position };
+        });
+        return { draggedIds, update, guides: snap.guides };
+    }, []);
+
+    const finishNodeDrag = useCallback((clientX?: number, clientY?: number, altKey = false) => {
         if (rafRef.current) {
             cancelAnimationFrame(rafRef.current);
             rafRef.current = null;
         }
         if (!dragRef.current.isDraggingNode) return;
+        latestDragPoint.current = null;
 
         const wasClick = !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.length === 1;
         const clickedNodeId = dragRef.current.initialSelectedNodes[0]?.id;
-        const currentViewport = viewportRef.current;
-        const dx = clientX == null ? 0 : (clientX - dragRef.current.startX) / currentViewport.k + dragRef.current.snapOffset.x;
-        const dy = clientY == null ? 0 : (clientY - dragRef.current.startY) / currentViewport.k + dragRef.current.snapOffset.y;
-        const initialPositions = dragRef.current.initialSelectedNodes;
-
         historyPausedRef.current = false;
         nodeDraggingRef.current = false;
         setIsNodeDragging(false);
         setDropTargetGroupId(null);
         if (dragRef.current.hasMoved && clientX != null && clientY != null) {
-            const movedIds = new Set(initialPositions.map((item) => item.id));
+            const { draggedIds: movedIds, update } = previewNodeDrag(clientX, clientY, altKey);
             setNodes((prev) => {
-                const moved = prev.map((node) => {
-                    const initial = initialPositions.find((item) => item.id === node.id);
-                    return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                });
+                const moved = update(prev);
                 const targetGroup = findGroupDropTarget(movedIds, moved);
                 if (targetGroup) return snapNodesIntoGroup(movedIds, moved, targetGroup);
                 return moved.map((node) => {
@@ -2096,53 +2155,24 @@ function InfiniteCanvasPage() {
                 setDialogNodeId(clickedNodeId);
             }
         }
-    }, []);
+    }, [previewNodeDrag]);
 
     const handleGlobalMouseMove = useCallback(
         (event: MouseEvent) => {
-            const currentViewport = viewportRef.current;
-
             if (dragRef.current.isDraggingNode) {
-                let dx = (event.clientX - dragRef.current.startX) / currentViewport.k;
-                let dy = (event.clientY - dragRef.current.startY) / currentViewport.k;
-                const initialPositions = dragRef.current.initialSelectedNodes;
-                // Snap the selection's bounds onto nearby nodes' edges and centers; holding Alt drags freely.
-                const draggedIds = new Set(initialPositions.map((item) => item.id));
-                const startNodes = nodesRef.current.map((node) => {
-                    const initial = initialPositions.find((item) => item.id === node.id);
-                    return initial ? { ...node, position: { x: initial.x, y: initial.y } } : node;
-                });
-                const moving = event.altKey ? null : draggedRect(startNodes, draggedIds, dx, dy);
-                if (moving) {
-                    const snap = snapMovingRect(moving, startNodes, draggedIds, currentViewport.k);
-                    dx += snap.offset.x;
-                    dy += snap.offset.y;
-                    dragRef.current.snapOffset = snap.offset;
-                    setSnapGuides(snap.guides);
-                } else {
-                    dragRef.current.snapOffset = { x: 0, y: 0 };
-                    setSnapGuides([]);
-                }
                 if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
                     dragRef.current.hasMoved = true;
                 }
-
-                const movedIds = new Set(initialPositions.map((item) => item.id));
-                const previewNodes = nodesRef.current.map((node) => {
-                    const initial = initialPositions.find((item) => item.id === node.id);
-                    return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                });
-                setDropTargetGroupId(findGroupDropTarget(movedIds, previewNodes)?.id || null);
-
-                if (rafRef.current) cancelAnimationFrame(rafRef.current);
+                latestDragPoint.current = { x: event.clientX, y: event.clientY, altKey: event.altKey };
+                if (rafRef.current !== null) return;
                 rafRef.current = requestAnimationFrame(() => {
-                    setNodes((prev) =>
-                        prev.map((node) => {
-                            const initial = initialPositions.find((item) => item.id === node.id);
-                            return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                        }),
-                    );
                     rafRef.current = null;
+                    const point = latestDragPoint.current;
+                    if (!point || !dragRef.current.isDraggingNode) return;
+                    const { draggedIds, update, guides } = previewNodeDrag(point.x, point.y, point.altKey);
+                    setSnapGuides(guides);
+                    setDropTargetGroupId(findGroupDropTarget(draggedIds, update(nodesRef.current))?.id || null);
+                    setNodes(update);
                 });
                 return;
             }
@@ -2154,7 +2184,7 @@ function InfiniteCanvasPage() {
                 setMouseWorld(screenToCanvas(event.clientX, event.clientY));
             }
         },
-        [finishNodeDrag, getConnectionDropTarget, screenToCanvas],
+        [getConnectionDropTarget, previewNodeDrag, screenToCanvas],
     );
 
     const handleGlobalPointerMove = useCallback(
@@ -2192,7 +2222,7 @@ function InfiniteCanvasPage() {
 
     const handleGlobalMouseUp = useCallback(
         (event: MouseEvent) => {
-            finishNodeDrag(event.clientX, event.clientY);
+            finishNodeDrag(event.clientX, event.clientY, event.altKey);
 
             selectionBoxRef.current = null;
             setSelectionBox(null);
@@ -3627,7 +3657,7 @@ function InfiniteCanvasPage() {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             const writeBack = studioHost && Boolean(sourceNode);
             const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
-            const preserveSource = writeBack && sourceNode?.type !== mode && !builtinPanel?.writeBackToSelf;
+            const preserveSource = writeBack && mode !== "model3d" && sourceNode?.type !== mode && !builtinPanel?.writeBackToSelf;
             const generationId = preserveSource ? nanoid() : undefined;
             const setNodes: typeof setCanvasNodes = preserveSource
                 ? (update) => setCanvasNodes((previous) => {
@@ -3645,28 +3675,55 @@ function InfiniteCanvasPage() {
                 })
                 : setCanvasNodes;
             const generationConfig = nodeGenerationConfig(sourceNode, mode);
-            if (studioHost && mode === "model3d" && !isAiConfigReady(generationConfig, generationConfig.model)) {
+            const directReady = isAiConfigReady(generationConfig, generationConfig.model);
+            let localTripo: TripoSettings | undefined;
+            if (studioHost && mode === "model3d" && sourceNode) {
+                try { localTripo = await fjRequest<TripoSettings>("/api/tripo/settings"); }
+                catch (error) {
+                    if (!directReady) { message.error(error instanceof Error ? error.message : "无法读取本地 Tripo 设置"); return; }
+                }
+            }
+            if (sourceNode && localTripo && (localTripo.configured || !directReady)) {
                 try {
                     const context = await hydrateNodeGenerationContext(buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, prompt));
-                    const reference = sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
-                        ? { dataUrl: sourceNode.metadata.content, name: sourceNode.title || "reference.png" }
-                        : context.referenceImages[0];
+                    const sourceImage = sourceNode.type === CanvasNodeType.Image && sourceNode.metadata?.content
+                        ? [{ id: sourceNode.id, dataUrl: sourceNode.metadata.content, name: sourceNode.title || "reference.png", type: sourceNode.metadata.mimeType || "image/png", storageKey: sourceNode.metadata.storageKey }]
+                        : [];
+                    const references = [...new Map([...sourceImage, ...context.referenceImages].map((item) => [item.id, item])).values()];
+                    if (references.length > MULTIVIEW_VIEWS.length) message.warning(t("canvas.projectPage.model3dMultiviewTrimmed", { count: MULTIVIEW_VIEWS.length }));
+                    const usable = references.slice(0, MULTIVIEW_VIEWS.length);
                     const effectivePrompt = context.prompt.trim();
-                    if (!effectivePrompt && !reference?.dataUrl) throw new Error("请输入建模提示词或连接参考图");
+                    if (!effectivePrompt && !usable.length) throw new Error("请输入建模提示词或连接参考图");
+                    const requestId = crypto.randomUUID();
                     const submit = async () => {
-                        let assetId: string | undefined;
-                        if (reference?.dataUrl) {
-                            const response = await fetch(reference.dataUrl);
-                            if (!response.ok) throw new Error("无法读取参考图");
-                            const blob = await response.blob();
-                            const extension = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-                            const name = reference.name.replace(/[\\/:*?"<>|]/g, "_");
-                            const imported = await importFangjingFiles([new File([blob], name.includes(".") ? name : `${name}.${extension}`, { type: blob.type })]);
-                            assetId = imported.result.assetIds[0];
+                        if (localModelSubmissions.current.has(nodeId)) return;
+                        localModelSubmissions.current.add(nodeId);
+                        try {
+                            const current = nodesRef.current.find(({ id }) => id === nodeId);
+                            if (!current) throw new Error("找不到建模来源节点");
+                            const board = await ensureFangjingSource(projectId, current);
+                            if (board && hasPendingModelOutput(board.nodes, nodeId, "tripo")) throw new Error("此节点已有正在进行的本地 Tripo 建模");
+                            const assetIds = await Promise.all(usable.map(async (reference) => {
+                                const url = new URL(reference.dataUrl, window.location.href);
+                                const existing = url.origin === window.location.origin && /^\/api\/resources\/([\w-]+)$/.exec(url.pathname)?.[1];
+                                if (existing) return existing;
+                                const response = await fetch(reference.dataUrl);
+                                if (!response.ok) throw new Error("无法读取参考图");
+                                const data = await response.blob();
+                                const blob = data.type ? data : new Blob([data], { type: reference.type });
+                                const name = reference.name.replace(/[\\/:*?"<>|]/g, "_");
+                                const assetId = await publishLibraryBlob(blob, name, reference.storageKey && `browser:storage:${reference.storageKey}`);
+                                if (!assetId) throw new Error("参考图未登记到资产库");
+                                return assetId;
+                            }));
+                            const assigned = assignMultiviewViews(usable, nodesWithSocketViews(nodesRef.current, connectionsRef.current, nodeId));
+                            await fjAction("tripo.submit", { boardId: projectId, nodeId, requestId, prompt: effectivePrompt, ...model3dRequestOptions(generationConfig),
+                                ...(assetIds.length > 1 ? { views: assetIds.map((assetId, index) => ({ view: assigned[index], assetId })) } : { assetId: assetIds[0] }) });
+                        } finally {
+                            localModelSubmissions.current.delete(nodeId);
                         }
-                        await fjAction("tripo.submit", { boardId: projectId, nodeId, prompt: effectivePrompt, assetId });
                     };
-                    if (!(await fjRequest<TripoSettings>("/api/tripo/settings")).configured) {
+                    if (!localTripo.configured) {
                         pendingTripo.current = submit;
                         setTripoSettingsOpen(true);
                         return;
@@ -3677,7 +3734,7 @@ function InfiniteCanvasPage() {
                 }
                 return;
             }
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+            if (!directReady) {
                 openConfigDialog(true);
                 return;
             }
@@ -3730,7 +3787,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
                 return;
             }
-            const markSourceStatus = sourceNode?.type !== CanvasNodeType.Image && !editingTextNode;
+            const markSourceStatus = sourceNode?.type !== CanvasNodeType.Image && !editingTextNode && !(writeBack && mode === "model3d");
             if (!effectivePrompt && (mode === "text" || mode === "audio")) {
                 finishGenerationRequest(nodeId, runController);
                 setRunningNodeId(null);
@@ -3950,7 +4007,7 @@ function InfiniteCanvasPage() {
 
                 if (mode === "model3d") {
                     const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Model3d];
-                    const isEmptyModel3dNode = writeBack || (sourceNode?.type === CanvasNodeType.Model3d && !sourceNode.metadata?.content);
+                    const isEmptyModel3dNode = sourceNode?.type === CanvasNodeType.Model3d && !sourceNode.metadata?.content && (!writeBack || Boolean(sourceNode.metadata?.model3dSourceNodeId));
                     const model3dId = isEmptyModel3dNode ? nodeId : nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
                     const model3dNode: CanvasNodeData = {
@@ -3960,13 +4017,15 @@ function InfiniteCanvasPage() {
                         position: isEmptyModel3dNode ? parent : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
                         width: isEmptyModel3dNode ? sourceNode?.width ?? spec.width : spec.width,
                         height: isEmptyModel3dNode ? sourceNode?.height ?? spec.height : spec.height,
-                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildModel3dGenerationMetadata(generationConfig), references: generationReferenceUrls(generationContext), generationMode: "model3d" },
+                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildModel3dGenerationMetadata(generationConfig), references: generationReferenceUrls(generationContext), generationMode: "model3d",
+                            ...(writeBack && { model3dSourceNodeId: sourceNode?.metadata?.model3dSourceNodeId || nodeId }),
+                        },
                     };
                     pendingChildIds = [model3dId];
                     setNodes((prev) =>
                         isEmptyModel3dNode
                             ? prev.map((node) => (node.id === nodeId ? { ...node, ...model3dNode, ...(writeBack && { metadata: { ...node.metadata, ...model3dNode.metadata, content: undefined, storageKey: undefined, resourceId: undefined, fangjingModelId: undefined } }) } : node))
-                            : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), model3dNode],
+                            : [...(writeBack ? prev : prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node))), model3dNode],
                     );
                     if (!isEmptyModel3dNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: model3dId }]);
                     const controller = startGenerationRequest(model3dId, nodeId, nodeId, runController);
@@ -4179,7 +4238,7 @@ function InfiniteCanvasPage() {
                 setNodes((prev) =>
                     prev.map((node) =>
                         node.id === nodeId || pendingChildIds.includes(node.id)
-                            ? node.id === nodeId && !markSourceStatus
+                            ? node.id === nodeId && !markSourceStatus && !pendingChildIds.includes(node.id)
                                 ? node
                                 : {
                                       ...node,
@@ -4538,7 +4597,10 @@ function InfiniteCanvasPage() {
         setPreviewNodeId(node.id);
         setPreviewImageId(imageId || null);
     }, []);
-    const handleNodeViewModel3d = useCallback((node: CanvasNodeData) => setPreviewModel3dNodeId(node.id), []);
+    const handleNodeViewModel3d = useCallback((node: CanvasNodeData) => {
+        if (studioHost && node.metadata?.fangjingModelId) setVoxelEditingNode(node);
+        else setPreviewModel3dNodeId(node.id);
+    }, [studioHost]);
     const selectedModel = selectedNodes.find((node) => node.type === CanvasNodeType.Model3d && (node.metadata?.content || node.metadata?.fangjingModelId));
     const openModelInDirector = () => {
         if (!selectedModel) return;
@@ -4559,6 +4621,11 @@ function InfiniteCanvasPage() {
     }, []);
     const handleNodeRetry = useCallback(
         (node: CanvasNodeData) => {
+            const workflow = node.metadata?.workflow;
+            if (workflow && (workflow.status === "failed" || workflow.status === "cancelled")) {
+                void fjAction("job.retry", { jobId: workflow.jobId }).catch((error: Error) => message.error(error.message));
+                return;
+            }
             if (node.type === CanvasNodeType.Text && (node.metadata?.textCount || 1) > 1) {
                 void generateNodeRef.current?.(node.id, "text", node.metadata?.prompt || "");
                 return;
@@ -4572,9 +4639,9 @@ function InfiniteCanvasPage() {
                 if (op && rawParams) {
                     try {
                         const params = JSON.parse(rawParams) as Model3dOpParams;
-                        const sourceId = connections.find((connection) => connection.toNodeId === node.id)?.fromNodeId;
+                        const sourceId = connectionsRef.current.find((connection) => connection.toNodeId === node.id)?.fromNodeId;
                         const writesBack = model3dOpDefinition(op).writesBack || (studioHost && (op === "rig" || op === "retarget"));
-                        const sourceNode = writesBack ? node : nodes.find((item) => item.id === sourceId);
+                        const sourceNode = writesBack ? node : nodesRef.current.find((item) => item.id === sourceId);
                         if (sourceNode) {
                             void runModel3dOperation(sourceNode, op, params, node.id);
                             return;
@@ -4588,7 +4655,7 @@ function InfiniteCanvasPage() {
             }
             void handleRetryNode(node);
         },
-        [connections, handleRetryNode, nodes, runModel3dOperation],
+        [handleRetryNode, message, runModel3dOperation, studioHost],
     );
     const handleNodeContextMenu = useCallback((event: ReactMouseEvent, nodeId: string) => {
         event.preventDefault();
@@ -4596,6 +4663,22 @@ function InfiniteCanvasPage() {
         setSelectedNodeIds((current) => (current.has(nodeId) ? current : new Set([nodeId])));
         setSelectedConnectionId(null);
         setContextMenu({ type: "node", x: event.clientX, y: event.clientY, nodeId });
+    }, []);
+    const connectionLabelsRef = useRef(multiviewLabelsByConnectionId);
+    connectionLabelsRef.current = multiviewLabelsByConnectionId;
+    const selectCanvasConnection = useCallback((id: string) => {
+        setSelectedConnectionId(id);
+        setSelectedNodeIds(new Set());
+        setContextMenu(null);
+    }, []);
+    const openCanvasConnectionMenu = useCallback((event: ReactMouseEvent<SVGPathElement>, id: string) => {
+        setSelectedConnectionId(id);
+        setSelectedNodeIds(new Set());
+        setContextMenu({ type: "connection", x: event.clientX, y: event.clientY, connectionId: id });
+    }, []);
+    const openCanvasConnectionLabel = useCallback((event: ReactMouseEvent<SVGGElement>, id: string) => {
+        const multiview = connectionLabelsRef.current.get(id);
+        if (multiview) setMultiviewViewMenu({ x: event.clientX, y: event.clientY, items: multiview.items, assignment: multiview.assignment });
     }, []);
 
     const renderNodePanel = useCallback(
@@ -4685,7 +4768,7 @@ function InfiniteCanvasPage() {
 
     return (
         <main className="flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            <CanvasSidePanel projectId={projectId} nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onInsertAsset={handleAssetInsert} />
+            <CanvasSidePanel projectId={projectId} nodes={describedNodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onInsertAsset={handleAssetInsert} />
             <section className="relative min-w-0 flex-1 overflow-hidden">
                 <CanvasTopBar
                     title={currentProject?.title || t("canvas.projectPage.untitledCanvas")}
@@ -4725,6 +4808,7 @@ function InfiniteCanvasPage() {
                 />}
 
                 <InfiniteCanvas
+                    trackPanFrames={isMiniMapOpen}
                     containerRef={containerRef}
                     viewport={viewport}
                     tool={canvasTool}
@@ -4757,11 +4841,8 @@ function InfiniteCanvasPage() {
                         </svg>
                     ) : null}
                     <svg className="absolute left-0 top-0 h-[10000px] w-[10000px] overflow-visible" style={{ pointerEvents: "none", transform: "translateZ(0)", zIndex: 0 }}>
-                        {connections
-                            .map((connection) => {
-                                const from = nodeById.get(connection.fromNodeId);
-                                const to = nodeById.get(connection.toNodeId);
-                                if (!from || !to) return null;
+                        {visibleConnections
+                            .map(({ connection, from, to }) => {
                                 const multiview = multiviewLabelsByConnectionId.get(connection.id);
 
                                 return (
@@ -4772,17 +4853,9 @@ function InfiniteCanvasPage() {
                                         to={to}
                                         active={selectedConnectionId === connection.id || relatedHighlight.connectionIds.has(connection.id)}
                                         label={multiview?.items.map((item) => t(`canvas.model3dOps.views.${item.view}`)).join(" · ")}
-                                        onLabelClick={multiview ? (event) => setMultiviewViewMenu({ x: event.clientX, y: event.clientY, items: multiview.items, assignment: multiview.assignment }) : undefined}
-                                        onSelect={() => {
-                                            setSelectedConnectionId(connection.id);
-                                            setSelectedNodeIds(new Set());
-                                            setContextMenu(null);
-                                        }}
-                                        onContextMenu={(event) => {
-                                            setSelectedConnectionId(connection.id);
-                                            setSelectedNodeIds(new Set());
-                                            setContextMenu({ type: "connection", x: event.clientX, y: event.clientY, connectionId: connection.id });
-                                        }}
+                                        onLabelClick={multiview ? openCanvasConnectionLabel : undefined}
+                                        onSelect={selectCanvasConnection}
+                                        onContextMenu={openCanvasConnectionMenu}
                                     />
                                 );
                             })}
@@ -4808,8 +4881,8 @@ function InfiniteCanvasPage() {
                             mentionReferences={mentionReferencesByNodeId.get(node.id) || EMPTY_REFERENCES}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
-                            renderPanel={renderNodePanel}
-                            renderNodeContent={renderNodeContentPanel}
+                            renderPanel={dialogNodeId === node.id ? renderNodePanel : undefined}
+                            renderNodeContent={node.type === CanvasNodeType.Config ? renderNodeContentPanel : undefined}
                             onMouseDown={handleNodeMouseDown}
                             onSelectCapture={handleNodeSelectCapture}
                             onHoverStart={handleNodeHoverStart}
@@ -4862,6 +4935,12 @@ function InfiniteCanvasPage() {
                                 cancelPendingConnectionCreate();
                                 setModel3dOpTarget({ nodeId: sourceId, op });
                             }}
+                            onVoxelize={studioHost ? () => {
+                                const source = nodeById.get(pendingConnectionCreate.connection.nodeId);
+                                cancelPendingConnectionCreate();
+                                setVoxelAttachments([]);
+                                if (source) setVoxelTarget(source);
+                            } : undefined}
                             onExtractTexture={() => {
                                 const sourceId = pendingConnectionCreate.connection.nodeId;
                                 const source = nodeById.get(sourceId);
@@ -5024,7 +5103,30 @@ function InfiniteCanvasPage() {
 
                 <input ref={imageInputRef} type="file" multiple accept={`image/*,video/*,audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav,${MODEL3D_IMPORT_ACCEPT}`} className="hidden" onChange={handleImageInputChange} />
 
+                <Modal title="转为体素" open={Boolean(voxelTarget)} centered okText="开始转换" cancelText="取消"
+                    destroyOnHidden confirmLoading={submittingVoxel} onOk={submitVoxelConversion} onCancel={() => !submittingVoxel && setVoxelTarget(null)}>
+                    <div className="grid gap-3 py-2">
+                        <p>{voxelTarget?.title} · 本地转换结果会加入资产库，并连接到原模型节点。</p>
+                        {/\.obj$|wavefront|\/obj/i.test([voxelTarget?.metadata?.mimeType, voxelTarget?.title].join(" ")) &&
+                            <label>材质与贴图（可选） <input type="file" multiple accept=".mtl,image/*" onChange={e => setVoxelAttachments(Array.from(e.target.files ?? []))} /></label>}
+                        <label>分辨率 <select value={voxelResolution} onChange={e => setVoxelResolution(Number(e.target.value))}>
+                            {[32,64,128,256,512].map(size => <option key={size}>{size}</option>)}
+                        </select></label>
+                        <label>填充 <select value={voxelMode} onChange={e => setVoxelMode(e.target.value)}>
+                            <option value="shell">表面壳</option><option value="solid">实心</option>
+                        </select></label>
+                    </div>
+                </Modal>
                 <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={() => setInfoNodeId(null)} />
+                <CanvasVoxelEditorModal
+                    boardId={projectId}
+                    node={voxelEditingNode}
+                    onClose={() => setVoxelEditingNode(null)}
+                    onSaved={(nodeId) => {
+                        setSelectedConnectionId(null);
+                        setSelectedNodeIds(new Set([nodeId]));
+                    }}
+                />
                 <CanvasPluginManagerModal open={pluginManagerOpen} onClose={() => setPluginManagerOpen(false)} />
 
                 {cropNode?.metadata?.content ? <CanvasNodeCropDialog dataUrl={cropNode.metadata.content} open={Boolean(cropNode)} onClose={() => setCropNodeId(null)} onConfirm={(crop) => void cropImageNode(cropNode!, crop)} /> : null}
@@ -5129,6 +5231,7 @@ function InfiniteCanvasPage() {
 
                 {previewDirectorDeskNode ? (
                     <CanvasDirectorDeskOverlay
+                        boardId={projectId}
                         node={previewDirectorDeskNode}
                         nodes={nodes}
                         connections={connections}

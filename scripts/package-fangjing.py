@@ -9,8 +9,8 @@ parser.add_argument("output", type=Path)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 dist = root / "web" / "dist"
-if not (dist / "index.html").is_file() or not (dist / "director-desk" / "index.html").is_file():
-    raise SystemExit("Build director-desk and web first")
+if not all((dist / entry).is_file() for entry in ("index.html", "director-desk/index.html", "voxel-editor/index.html")):
+    raise SystemExit("Build director-desk, voxel-editor and web first")
 out = args.output.resolve()
 out.parent.mkdir(parents=True, exist_ok=True)
 subprocess.run(["git", "archive", "--format=zip", "--output", str(out), "HEAD"], cwd=root, check=True)

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { DirectorObject } from "../schema/directorProject";
-import { editVoxel, useVoxelStudio } from "./voxelStudio";
+import { editVoxel, resolveVoxelCanvasOrigin, useVoxelStudio } from "./voxelStudio";
 
 const object: DirectorObject = {
   id: "object", name: "Voxel", kind: "prop", visible: true, locked: false,
@@ -42,4 +42,13 @@ it("deletes from the shared prefab only when the prefab scope is selected", asyn
   }));
   await editVoxel(object, pick, "delete");
   expect(requests).toEqual([{ type: "model.paint", modelId: "prefab", nodeId: "voxels", edits: [{ x: 0, y: 5, z: 5, color: null }] }]);
+});
+
+it("keeps the board-card ID distinct from the director session and resolves model provenance", () => {
+  const query = new URLSearchParams({ boardId: "board", instanceId: "desk-card", directorId: "director-document" });
+  const model = { kind: "model" as const, sourceNodeId: "raw-model", fileName: "fixture.glb", name: "Fixture", url: "/api/resources/raw-asset", resourceId: "raw-asset" };
+  expect(resolveVoxelCanvasOrigin(query, model.sourceNodeId, [], [model])).toEqual({ boardId: "board", deskNodeId: "desk-card", sourceNodeId: "raw-model" });
+  expect(resolveVoxelCanvasOrigin(query, undefined, ["raw-asset"], [model]).sourceNodeId).toBe("raw-model");
+  expect(resolveVoxelCanvasOrigin(query, undefined, ["raw-asset"], [model, { ...model, sourceNodeId: "other-model" }])).toEqual({ boardId: "board", deskNodeId: "desk-card", sourceNodeId: undefined });
+  expect(resolveVoxelCanvasOrigin(new URLSearchParams({ directorId: "director-document" }), model.sourceNodeId, [], [model])).toEqual({});
 });

@@ -17,7 +17,7 @@ it("shares the canvas card project with Studio and respects concurrent host edit
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     if (url === "/api/health") return Response.json({ service: "fangjing-canvas" });
     if (url === "/api/directors/canvas-director") return Response.json(remote);
-    if (url === "/api/actions") {
+    if (url === "/api/actions?summary=1") {
       const save = JSON.parse(String(options?.body));
       received.push(save);
       if (save.expectedUpdatedAt !== remote.updatedAt) return Response.json({ error: "conflict" }, { status: 409 });

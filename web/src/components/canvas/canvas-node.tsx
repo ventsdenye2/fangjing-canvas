@@ -308,6 +308,9 @@ export const CanvasNode = React.memo(function CanvasNode({
         };
     }, [handleResizeMove, handleResizeUp]);
 
+    const workflow = data.metadata?.workflow;
+    const voxelParameters = workflow?.kind === "voxel" && workflow.resolution && workflow.mode ? `${workflow.resolution} · ${workflow.mode === "solid" ? "实心" : "表面壳"}` : undefined;
+
     return (
         <div
             data-node-id={data.id}
@@ -336,7 +339,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             }}
         >
             {!referenceSelectionState && (isSelected || hovered || isEditingTitle) && (
-                <div className="absolute left-3 top-[-28px] z-[65] max-w-[calc(100%-24px)]" onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
+                <div className={`absolute left-3 top-[-28px] z-[65] ${voxelParameters ? "max-w-[calc(100%-112px)]" : "max-w-[calc(100%-24px)]"}`} onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
                     {isEditingTitle ? (
                         <input
                             ref={titleInputRef}
@@ -370,6 +373,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     )}
                 </div>
             )}
+            {voxelParameters && <span className="pointer-events-none absolute right-3 top-[-22px] text-[10px]" style={{ color: theme.node.text }}>{voxelParameters}</span>}
 
             <div
                 className="relative h-full w-full overflow-visible rounded-3xl border-2"
@@ -402,7 +406,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                     // A 3D node is small on the canvas and its orbit controls need room, so a double-click
                     // opens the model in a large viewer, mirroring how an image node opens its preview.
-                    if (data.type === CanvasNodeType.Model3d && hasModel3dContent) {
+                    if (data.type === CanvasNodeType.Model3d && (hasModel3dContent || data.metadata?.fangjingModelId)) {
                         event.stopPropagation();
                         onViewModel3d?.(data);
                         return;
@@ -758,34 +762,22 @@ function Model3dNodeContent({ node, theme, onModel3dThumbnail }: NodeContentRend
     const { t } = useTranslation();
     const live = useCanvasUiStore((state) => state.model3dLiveNodeIds.includes(node.id));
     const liveCount = useCanvasUiStore((state) => state.model3dLiveNodeIds.length);
+    const autoOwner = useCanvasUiStore((state) => state.model3dThumbnailNodeId);
+    const claimThumbnail = useCanvasUiStore((state) => state.claimModel3dThumbnail);
     const activate = useCanvasUiStore((state) => state.activateModel3dNode);
     const deactivate = useCanvasUiStore((state) => state.deactivateModel3dNode);
     const preview = node.metadata?.model3dPreview;
-    const needsThumbnail = Boolean(node.metadata?.content) && !preview && Boolean(onModel3dThumbnail);
-    // Separates a slot taken to produce a still from one the user asked for by clicking; only the former is
-    // handed back once the still exists.
-    const autoClaimedRef = useRef(false);
-
-    // A node with no still has nothing to show until it has rendered once, so it claims a slot to make one.
-    // Claiming rather than rendering straight away is what keeps a pile of freshly split parts from opening a
-    // context each at the same moment. Losing the claim is normal: the slot count changing re-runs this, so
-    // whoever is still waiting tries again as slots free up.
+    const content = node.metadata?.content;
+    const [failedThumbnail, setFailedThumbnail] = useState<string>();
+    const needsThumbnail = Boolean(content) && !preview && Boolean(onModel3dThumbnail) && failedThumbnail !== content;
+    // Only one automatic thumbnail can occupy a slot, while manual viewers retain priority.
     useEffect(() => {
-        if (needsThumbnail && !live && liveCount < MODEL3D_LIVE_LIMIT) {
-            autoClaimedRef.current = true;
-            activate(node.id);
-        }
-    }, [needsThumbnail, live, liveCount, activate, node.id]);
-
-    // Hand the slot back once the still is saved, or the first few nodes would hold every slot and the rest
-    // would wait for a still that never comes. A slot the user claimed is kept: demoting the model back to a
-    // still while they are dragging it would be the wrong answer.
+        if (needsThumbnail && !autoOwner && !live && liveCount < MODEL3D_LIVE_LIMIT) claimThumbnail(node.id);
+    }, [needsThumbnail, autoOwner, live, liveCount, claimThumbnail, node.id]);
     useEffect(() => {
-        if (preview && autoClaimedRef.current) {
-            autoClaimedRef.current = false;
-            deactivate(node.id);
-        }
-    }, [preview, deactivate, node.id]);
+        if (!content || (preview && autoOwner === node.id)) deactivate(node.id);
+    }, [content, preview, autoOwner, deactivate, node.id]);
+    useEffect(() => () => deactivate(node.id), [deactivate, node.id]);
 
     if (!node.metadata?.content)
         return (
@@ -798,11 +790,12 @@ function Model3dNodeContent({ node, theme, onModel3dThumbnail }: NodeContentRend
     // A 3D node costs a WebGL context and a render loop while it is live, and a canvas can hold far more of them
     // than the browser allows contexts for, so a node that has a still to show stays a still until asked. Without
     // a still there is nothing to show yet, so it renders once and saves one through onThumbnail.
-    if (!live && needsThumbnail)
+    if (!live && !preview)
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
                 <Box className="size-7 opacity-35" />
-                <span className="text-sm">{t("canvas.model3d.loading")}</span>
+                {needsThumbnail ? <span className="text-sm">{t("canvas.model3d.loading")}</span> :
+                    <button type="button" className="text-sm" onClick={(event) => { event.stopPropagation(); activate(node.id); }}>{t(failedThumbnail === content ? "canvas.model3d.loadFailed" : "canvas.model3d.activate")}</button>}
             </div>
         );
 
@@ -817,7 +810,6 @@ function Model3dNodeContent({ node, theme, onModel3dThumbnail }: NodeContentRend
                 onMouseDown={(event) => event.stopPropagation()}
                 onClick={(event) => {
                     event.stopPropagation();
-                    autoClaimedRef.current = false;
                     activate(node.id);
                 }}
             >
@@ -838,6 +830,7 @@ function Model3dNodeContent({ node, theme, onModel3dThumbnail }: NodeContentRend
             mimeType={node.metadata.mimeType}
             quad={node.metadata.model3dQuad === "true"}
             onThumbnail={preview || !onModel3dThumbnail ? undefined : (blob) => onModel3dThumbnail(node.id, blob)}
+            onLoadFailure={autoOwner === node.id ? () => { setFailedThumbnail(content); deactivate(node.id); } : undefined}
         />
     );
 }

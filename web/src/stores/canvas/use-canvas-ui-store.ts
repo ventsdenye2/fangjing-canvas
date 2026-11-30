@@ -23,6 +23,8 @@ type CanvasUiStore = {
      * only ever pushed off the end by newer activations.
      */
     model3dLiveNodeIds: string[];
+    model3dThumbnailNodeId: string | null;
+    claimModel3dThumbnail: (nodeId: string) => void;
     activateModel3dNode: (nodeId: string) => void;
     deactivateModel3dNode: (nodeId: string) => void;
     startEditingProject: (id: string, title: string) => void;
@@ -41,10 +43,22 @@ export const useCanvasUiStore = create<CanvasUiStore>((set) => ({
     parameterRowsOpen: true,
     setParameterRowsOpen: (parameterRowsOpen) => set({ parameterRowsOpen }),
     model3dLiveNodeIds: [],
+    model3dThumbnailNodeId: null,
+    claimModel3dThumbnail: (nodeId) => set((state) => {
+        if (state.model3dThumbnailNodeId || state.model3dLiveNodeIds.length >= MODEL3D_LIVE_LIMIT || state.model3dLiveNodeIds.includes(nodeId)) return state;
+        return { model3dThumbnailNodeId: nodeId, model3dLiveNodeIds: [...state.model3dLiveNodeIds, nodeId] };
+    }),
     // Newly activated goes to the front, so a node the user just clicked is always live and it is the
     // least recently activated one that gives up its context.
-    activateModel3dNode: (nodeId) => set((state) => ({ model3dLiveNodeIds: [nodeId, ...state.model3dLiveNodeIds.filter((id) => id !== nodeId)].slice(0, MODEL3D_LIVE_LIMIT) })),
-    deactivateModel3dNode: (nodeId) => set((state) => ({ model3dLiveNodeIds: state.model3dLiveNodeIds.filter((id) => id !== nodeId) })),
+    activateModel3dNode: (nodeId) => set((state) => {
+        const model3dLiveNodeIds = [nodeId, ...state.model3dLiveNodeIds.filter((id) => id !== nodeId)].slice(0, MODEL3D_LIVE_LIMIT);
+        const thumbnail = state.model3dThumbnailNodeId;
+        return { model3dLiveNodeIds, model3dThumbnailNodeId: thumbnail && thumbnail !== nodeId && model3dLiveNodeIds.includes(thumbnail) ? thumbnail : null };
+    }),
+    deactivateModel3dNode: (nodeId) => set((state) => state.model3dLiveNodeIds.includes(nodeId) ? ({
+        model3dLiveNodeIds: state.model3dLiveNodeIds.filter((id) => id !== nodeId),
+        model3dThumbnailNodeId: state.model3dThumbnailNodeId === nodeId ? null : state.model3dThumbnailNodeId,
+    }) : state),
     startEditingProject: (editingProjectId, editingProjectTitle) => set({ editingProjectId, editingProjectTitle }),
     setEditingProjectTitle: (editingProjectTitle) => set({ editingProjectTitle }),
     stopEditingProject: () => set({ editingProjectId: null }),

@@ -19,6 +19,7 @@ export function ConnectionCreateMenu({
     sourceNode,
     onCreate,
     onModel3dOp,
+    onVoxelize,
     onExtractTexture,
     onApplyTextures,
     onClose,
@@ -27,6 +28,7 @@ export function ConnectionCreateMenu({
     sourceNode?: CanvasNodeData;
     onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio | CanvasNodeType.Model3d | CanvasNodeType.DirectorDesk) => void;
     onModel3dOp?: (op: Model3dOpId) => void;
+    onVoxelize?: () => void;
     onExtractTexture?: () => void;
     onApplyTextures?: () => void;
     onClose: () => void;
@@ -57,6 +59,7 @@ export function ConnectionCreateMenu({
                             const blocked = model3dOpBlockedReason(op, sourceNode);
                             return <ConnectionCreateOption key={op} theme={theme} icon={<span className="[&>svg]:size-5">{MODEL3D_OP_ICONS[op]}</span>} title={model3dOpLabel(op)} disabled={Boolean(blocked)} hint={blocked || undefined} onClick={() => onModel3dOp?.(op)} />;
                         })}
+                        {onVoxelize && <ConnectionCreateOption theme={theme} icon={<Box className="size-5" />} title="转为体素" onClick={onVoxelize} />}
                         {onExtractTexture ? <ConnectionCreateOption theme={theme} icon={<ImageDown className="size-5" />} title={t("canvas.model3dTextures.extract")} onClick={onExtractTexture} /> : null}
                         {onApplyTextures ? <ConnectionCreateOption theme={theme} icon={<PaintBucket className="size-5" />} title={t("canvas.model3dTextures.apply")} onClick={onApplyTextures} /> : null}
                         <div className="my-1 border-t" style={{ borderColor: theme.node.stroke }} />

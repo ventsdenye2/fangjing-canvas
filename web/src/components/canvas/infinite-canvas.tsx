@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -9,6 +9,7 @@ type InfiniteCanvasProps = {
     viewport: ViewportTransform;
     tool: "select" | "pan";
     backgroundMode?: CanvasBackgroundMode;
+    trackPanFrames?: boolean;
     onViewportChange: (viewport: ViewportTransform) => void;
     onCanvasMouseDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
     onCanvasDeselect?: () => void;
@@ -18,7 +19,19 @@ type InfiniteCanvasProps = {
     children: React.ReactNode;
 };
 
-export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
+export const CANVAS_OVERSCAN_PX = 156;
+const PAN_CULL_STEP = 104;
+
+function viewportTransform({ x, y, k }: ViewportTransform) {
+    return `translate(${x}px, ${y}px) scale(${k})`;
+}
+
+function gridPosition({ x, y, k }: ViewportTransform) {
+    const size = 48 * k;
+    return `${x % size}px ${y % size}px`;
+}
+
+export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", trackPanFrames, onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const panState = useRef({
         isPanning: false,
@@ -30,15 +43,28 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         startedOnBackground: false,
     });
     const scaleRef = useRef(viewport.k);
+    const layerRef = useRef<HTMLDivElement>(null);
+    const gridRef = useRef<HTMLDivElement>(null);
+    const lastPublished = useRef(viewport);
+    const callbacks = useRef({ onViewportChange, onCanvasDeselect, trackPanFrames });
+    callbacks.current = { onViewportChange, onCanvasDeselect, trackPanFrames };
+    const finishPanRef = useRef<(deselect: boolean) => void>(() => {});
     const frameRef = useRef<number | null>(null);
     const nextViewportRef = useRef<ViewportTransform | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isControlPressed, setIsControlPressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         scaleRef.current = viewport.k;
-    }, [viewport.k]);
+        if (!panState.current.isPanning) lastPublished.current = viewport;
+        else if (nextViewportRef.current) drawLiveViewport(nextViewportRef.current);
+    }, [viewport]);
+
+    function drawLiveViewport(next: ViewportTransform) {
+        if (layerRef.current) layerRef.current.style.transform = viewportTransform(next);
+        if (gridRef.current) gridRef.current.style.backgroundPosition = gridPosition(next);
+    }
 
     useEffect(
         () => () => {
@@ -69,9 +95,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         const handleBlur = () => {
             setIsSpacePressed(false);
             setIsControlPressed(false);
-            panState.current.isPanning = false;
-            setIsPanning(false);
-            document.body.style.cursor = "";
+            finishPanRef.current(false);
         };
 
         window.addEventListener("keydown", handleKeyDown);
@@ -127,6 +151,8 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
                 hasMoved: false,
                 startedOnBackground: isBackgroundClick,
             };
+            nextViewportRef.current = null;
+            callbacks.current.onViewportChange(viewport);
             setIsPanning(true);
             document.body.style.cursor = "grabbing";
             return;
@@ -163,20 +189,37 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             if (frameRef.current) return;
             frameRef.current = requestAnimationFrame(() => {
                 frameRef.current = null;
-                if (nextViewportRef.current) onViewportChange(nextViewportRef.current);
+                const next = nextViewportRef.current;
+                if (!next) return;
+                drawLiveViewport(next);
+                const previous = lastPublished.current;
+                if (callbacks.current.trackPanFrames || Math.abs(previous.x - next.x) >= PAN_CULL_STEP || Math.abs(previous.y - next.y) >= PAN_CULL_STEP) {
+                    lastPublished.current = next;
+                    callbacks.current.onViewportChange(next);
+                }
             });
         };
 
-        const handlePointerUp = () => {
+        const finishPan = (deselect: boolean) => {
             if (!panState.current.isPanning) return;
 
-            if (!panState.current.hasMoved && panState.current.startedOnBackground) {
-                onCanvasDeselect?.();
+            if (frameRef.current !== null) {
+                cancelAnimationFrame(frameRef.current);
+                frameRef.current = null;
             }
+            const next = nextViewportRef.current;
+            nextViewportRef.current = null;
+            if (next) {
+                drawLiveViewport(next);
+                if (next !== lastPublished.current) callbacks.current.onViewportChange(next);
+            }
+            if (deselect && !panState.current.hasMoved && panState.current.startedOnBackground) callbacks.current.onCanvasDeselect?.();
             panState.current.isPanning = false;
             setIsPanning(false);
             document.body.style.cursor = "";
         };
+        finishPanRef.current = finishPan;
+        const handlePointerUp = () => finishPan(true);
 
         window.addEventListener("pointermove", handlePointerMove);
         window.addEventListener("pointerup", handlePointerUp);
@@ -187,7 +230,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             window.removeEventListener("pointercancel", handlePointerUp);
             document.body.style.cursor = "";
         };
-    }, [onCanvasDeselect, onViewportChange]);
+    }, []);
 
     useEffect(() => {
         const container = containerRef.current;
@@ -219,11 +262,12 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
         >
-            <CanvasGrid viewport={viewport} mode={backgroundMode} />
+            <CanvasGrid gridRef={gridRef} viewport={viewport} mode={backgroundMode} />
             <div
+                ref={layerRef}
                 className="absolute origin-top-left"
                 style={{
-                    transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})`,
+                    transform: viewportTransform(viewport),
                 }}
             >
                 {children}
@@ -232,24 +276,23 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
     );
 }
 
-function CanvasGrid({ viewport, mode }: { viewport: ViewportTransform; mode: CanvasBackgroundMode }) {
+function CanvasGrid({ gridRef, viewport, mode }: { gridRef: React.RefObject<HTMLDivElement | null>; viewport: ViewportTransform; mode: CanvasBackgroundMode }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     if (mode === "blank") return null;
 
     const gridSize = 48 * viewport.k;
-    const x = viewport.x % gridSize;
-    const y = viewport.y % gridSize;
     const dotSize = viewport.k < 0.12 ? 0.8 : 1.15;
     const backgroundImage =
         mode === "dots" ? `radial-gradient(circle, ${theme.canvas.dot} ${dotSize}px, transparent ${dotSize + 0.2}px)` : `linear-gradient(${theme.canvas.line} 1px, transparent 1px), linear-gradient(90deg, ${theme.canvas.line} 1px, transparent 1px)`;
 
     return (
         <div
+            ref={gridRef}
             className="pointer-events-none absolute inset-0 opacity-40"
             style={{
                 backgroundImage,
                 backgroundSize: `${gridSize}px ${gridSize}px`,
-                backgroundPosition: `${x}px ${y}px`,
+                backgroundPosition: gridPosition(viewport),
             }}
         />
     );

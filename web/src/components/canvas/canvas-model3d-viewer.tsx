@@ -226,11 +226,12 @@ type Model3dViewerProps = {
      * it is not rendering live. Passing it turns on the readable drawing buffer, so it is left off elsewhere.
      */
     onThumbnail?: (blob: Blob) => void;
+    onLoadFailure?: () => void;
     /** Export the view as it currently appears, including orbit, pan, zoom, and the active render mode. */
     onCaptureView?: (blob: Blob) => void;
 };
 
-export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType, quad = false, showControls = false, onThumbnail, onCaptureView }: Model3dViewerProps) {
+export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType, quad = false, showControls = false, onThumbnail, onCaptureView, onLoadFailure }: Model3dViewerProps) {
     const { t } = useTranslation();
     const mountRef = useRef<HTMLDivElement>(null);
     const controlsRef = useRef<any>(null);
@@ -241,6 +242,8 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
     const captureViewRef = useRef<(() => Promise<Blob>) | null>(null);
     const fillRef = useRef(theme.node.fill);
     fillRef.current = theme.node.fill;
+    const loadFailure = useRef(onLoadFailure);
+    loadFailure.current = onLoadFailure;
     // Requests one more frame from the on-demand loop after something outside it changes the scene.
     const invalidateRef = useRef<(() => void) | null>(null);
     const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
@@ -255,6 +258,11 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
         if (!mount || !src) return;
         let disposed = false;
         let frame = 0;
+        const onLoadError = () => {
+            if (disposed) return;
+            setStatus("error");
+            loadFailure.current?.();
+        };
         let renderer: any = null;
         let controls: any = null;
         let scene: any = null;
@@ -451,19 +459,16 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
                     // OrbitControls with damping keeps reporting change until it settles, so the loop stays live
                     // while the user is dragging and stops on its own once it comes to rest.
                     let dirty = true;
-                    controls.addEventListener("change", () => {
-                        dirty = true;
-                    });
-                    invalidateRef.current = () => {
-                        dirty = true;
-                    };
                     let captured = !onThumbnail;
+                    let wasAnimating = false;
                     const render = () => {
+                        frame = 0;
                         if (disposed) return;
                         const delta = clock.getDelta();
                         // An animating rig changes every frame; damping settles over several.
                         const animating = Boolean(mixerRef.current && actionsRef.current.some((action: any) => action.isRunning?.()));
-                        if (animating) mixerRef.current.update(delta);
+                        if (animating && wasAnimating) mixerRef.current.update(delta);
+                        wasAnimating = animating;
                         const moved = controls.update();
                         if (dirty || animating || moved) {
                             renderer.render(scene, camera);
@@ -475,15 +480,20 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
                                 captureThumbnail(canvas, (blob) => !disposed && onThumbnail?.(blob));
                             }
                         }
-                        frame = requestAnimationFrame(render);
+                        if (animating || moved) schedule();
                     };
-                    render();
+                    const schedule = () => {
+                        if (!disposed && !frame) frame = requestAnimationFrame(render);
+                    };
+                    const invalidate = () => { dirty = true; schedule(); };
+                    controls.addEventListener("change", invalidate);
+                    invalidateRef.current = invalidate;
+                    schedule();
                 };
-                const onLoadError = () => !disposed && setStatus("error");
                 if (isFbxSource(src, mimeType)) loadFbxLoader().then((FBXLoader: any) => !disposed && new FBXLoader().load(src, onLoaded, undefined, onLoadError), onLoadError);
                 else new GLTFLoader().load(src, onLoaded, undefined, onLoadError);
             })
-            .catch(() => !disposed && setStatus("error"));
+            .catch(onLoadError);
 
         return () => {
             disposed = true;

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fail, lookup } from './actions.mjs';
-import { openProjectService } from './project-service.mjs';
+import { openProjectService, workerVoxelize } from './project-service.mjs';
 import { bambuResource } from './native-assets.mjs';
 
 const defaultWebDir = fileURLToPath(new URL('../../web/dist/', import.meta.url));
@@ -62,8 +62,8 @@ async function serveWeb(req, res, webDir, pathname) {
     const requested = resolve(webDir, relative);
     if (requested !== webDir && !requested.startsWith(webDir + sep)) fail('Invalid file path', 400);
     const existing = await stat(requested).catch(() => null);
-    const director = pathname === '/director-desk' || pathname.startsWith('/director-desk/');
-    const entry = director ? join(webDir, 'director-desk', 'index.html') : join(webDir, 'index.html');
+    const app = ['director-desk', 'voxel-editor'].find(name => pathname === '/' + name || pathname.startsWith('/' + name + '/'));
+    const entry = join(webDir, app ?? '', 'index.html');
     const file = existing?.isFile() ? requested : entry;
     if (file !== requested && extname(relative)) fail('File not found', 404);
     const info = await stat(file).catch(() => null);
@@ -76,6 +76,7 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
     webDir = resolve(webDir);
     const service = await openProjectService({ dataDir, geometry, tripo, creative });
     const clients = new Set();
+    const summaryEvents = new WeakMap();
     const server = createServer(async (req, res) => {
         res.setHeader('X-Content-Type-Options', 'nosniff');
         try {
@@ -85,7 +86,25 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (req.method === 'GET' && pathname === '/api/health') return json(res, { service: 'fangjing-canvas' });
             if (req.method === 'GET' && pathname === '/api/state') return json(res, await service.view({ summary: url.searchParams.get('summary') === '1' }));
             if (req.method === 'GET' && pathname === '/api/library') return json(res, service.library());
-            if (req.method === 'POST' && pathname === '/api/actions') return json(res, await service.dispatch(await jsonBody(req), { origin: `http://${req.headers.host}` }));
+            if (req.method === 'POST' && pathname === '/api/voxel/editor-convert') {
+                const { files, resolution, mode, name } = await jsonBody(req);
+                if (!Array.isArray(files) || !files.length || files.some(file => !file || typeof file.name !== 'string' || typeof file.data !== 'string')) fail('模型文件无效');
+                const input = { files: files.map(file => ({ name: file.relativePath || file.name, data: Buffer.from(file.data, 'base64') })), resolution, mode, name };
+                const controller = new AbortController();
+                res.once('close', () => controller.abort());
+                try {
+                    const result = await workerVoxelize(input, controller.signal, async () => {});
+                    if (!res.destroyed) return json(res, result);
+                } catch (error) {
+                    if (!res.destroyed) fail(error.message);
+                }
+                return;
+            }
+            if (req.method === 'POST' && pathname === '/api/actions') {
+                const response = await service.dispatch(await jsonBody(req), { origin: `http://${req.headers.host}` });
+                if (response.state && url.searchParams.get('summary') === '1') response.state = service.summarize(response.state);
+                return json(res, response);
+            }
             if (pathname === '/api/tripo/settings' || pathname === '/api/tripo/test') {
                 const { handleTripoSettings } = tripo ?? await import('../tripo.mjs');
                 if (typeof handleTripoSettings !== 'function') fail('Tripo settings unavailable', 503);
@@ -113,11 +132,26 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
                         if (content === previousItems) return;
                         previousItems = content;
                         res.write(`id: ${library.revision}\nevent: change\ndata: {"revision":${library.revision},"items":${content}}\n\n`);
-                    } else res.write(`id: ${value.revision}\nevent: change\ndata: ${JSON.stringify(value)}\n\n`);
+                    } else {
+                        let payload;
+                        if (url.searchParams.get('summary') === '1') {
+                            payload = summaryEvents.get(value);
+                            if (!payload) {
+                                payload = JSON.stringify(service.summarize(value));
+                                summaryEvents.set(value, payload);
+                            }
+                        } else payload = JSON.stringify(value);
+                        res.write(`id: ${value.revision}\nevent: change\ndata: ${payload}\n\n`);
+                    }
                 };
+                const boardId = url.searchParams.get('boardId');
+                const focusedAt = Number(url.searchParams.get('focusedAt'));
+                const untrack = pathname === '/api/events' && boardId && Number.isFinite(focusedAt)
+                    ? service.trackCanvas(boardId, focusedAt) : null;
                 clients.add(res);
                 service.events.on('change', emit);
                 res.on('close', () => {
+                    untrack?.();
                     clients.delete(res);
                     service.events.off('change', emit);
                 });
@@ -129,8 +163,15 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (req.method === 'GET' && pathname.startsWith('/api/directors/')) return json(res, service.director(pathname.slice('/api/directors/'.length)));
             const preview = /^\/api\/models\/([^/]+)\/preview\.glb$/.exec(pathname);
             if (req.method === 'GET' && preview) {
+                const tag = '"preview-2-' + service.previewRevision(preview[1]) + '"';
+                res.setHeader('ETag', tag);
+                res.setHeader('Cache-Control', 'private, no-cache');
+                if (req.headers['if-none-match'] === tag) {
+                    res.writeHead(304);
+                    return res.end();
+                }
                 const bytes = await service.preview(preview[1]);
-                res.writeHead(200, { 'Content-Type': 'model/gltf-binary', 'Cache-Control': 'no-cache', 'Content-Length': bytes.byteLength });
+                res.writeHead(200, { 'Content-Type': 'model/gltf-binary', 'Content-Length': bytes.byteLength });
                 return res.end(bytes);
             }
             if (req.method === 'GET' && pathname.startsWith('/api/models/')) return json(res, service.model(pathname.slice('/api/models/'.length)));
@@ -138,7 +179,7 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (['HEAD', 'GET'].includes(req.method) && pathname.startsWith('/api/bambu/files/')) {
                 const [, , , , id, filename] = pathname.split('/');
                 const resource = bambuResource(service.resource(id));
-                if (filename !== resource.name || pathname !== `/api/bambu/files/${id}/${filename}`) fail('Bambu file not found', 404);
+                if (!/\.3mf$/i.test(filename ?? '') || pathname !== `/api/bambu/files/${id}/${filename}`) fail('Bambu file not found', 404);
                 return sendResource(req, res, resource, 'model/3mf');
             }
             if (['HEAD', 'GET'].includes(req.method) && pathname.startsWith('/api/resources/')) {

@@ -51,6 +51,17 @@ export type CanvasNodeText = {
 };
 
 export type CanvasNodeMetadata = {
+    workflow?: {
+        kind: "voxel" | "tripo";
+        jobId: string;
+        status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+        sourceNodeId?: string;
+        sourceNodeIds?: string[];
+        sourceAssetIds: string[];
+        resolution?: number;
+        mode?: "shell" | "solid";
+    };
+    model3dSourceNodeId?: string;
     content?: string;
     composerContent?: string;
     prompt?: string;

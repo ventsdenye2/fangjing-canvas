@@ -1,6 +1,7 @@
 import { getMediaBlob } from "@/services/file-storage";
 import type { CanvasNodeData } from "@/types/canvas";
 import { fjAction, fjRequest, importFangjingFiles, type FjState, type Job } from "./fangjing";
+import { publishLibraryBlob } from "./project-library";
 
 export type StudioAnimationOperation = "rig-check" | "rig" | "retarget";
 type AnimationParams = Record<string, string | number | boolean>;
@@ -28,8 +29,13 @@ export async function resolveStudioAnimationInput(node: CanvasNodeData, operatio
         return { input: metadata.model3dSourceTaskId };
     }
     if (metadata?.model3dSourceTaskId) return { input: metadata.model3dSourceTaskId };
+    return { assetId: await resolveStudioModelResource(node, signal) };
+}
+
+export async function resolveStudioModelResource(node: CanvasNodeData, signal: AbortSignal): Promise<string> {
+    const metadata = node.metadata;
     const resourceId = metadata?.resourceId ?? /\/api\/resources\/([\w-]+)$/i.exec(metadata?.content ?? "")?.[1];
-    if (resourceId) return { assetId: resourceId };
+    if (resourceId) return resourceId;
 
     let blob = metadata?.storageKey ? await getMediaBlob(metadata.storageKey) : undefined;
     if (!blob && metadata?.content) {
@@ -42,9 +48,14 @@ export async function resolveStudioAnimationInput(node: CanvasNodeData, operatio
     const name = node.title.replace(/[\\/:*?"<>|]/g, "_") || "model";
     const extension = /fbx/i.test(mime) ? "fbx" : /wavefront|\/obj/i.test(mime) ? "obj" : /gltf\+json/i.test(mime) ? "gltf" : "glb";
     const fileName = /\.(glb|gltf|obj|fbx)$/i.test(name) ? name : `${name}.${extension}`;
+    if (metadata?.storageKey) {
+        const assetId = await publishLibraryBlob(blob.type === mime ? blob : new Blob([blob], { type: mime }), name, `browser:storage:${metadata.storageKey}`, undefined, fileName);
+        if (!assetId) throw new Error("原模型未登记到素材库。");
+        return assetId;
+    }
     const { result } = await importFangjingFiles([new File([blob], fileName, { type: mime })]);
     if (!result.assetIds[0]) throw new Error("原模型未登记到素材库。");
-    return { assetId: result.assetIds[0] };
+    return result.assetIds[0];
 }
 
 function nextStatus(signal: AbortSignal) {

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { unzipSync, strFromU8 } from 'fflate';
 import sharp from 'sharp';
+import { Vector3 } from 'three';
 import { voxelize, readProject, exportProject } from './index.mjs';
+import { buildVoxelGeometry } from './mesh.mjs';
 
 const textFile = (name, text) => ({ name, data: Buffer.from(text) });
 const cube = textFile('cube.obj', [
@@ -83,4 +85,48 @@ test('GLB samples an embedded base-color texture and applies scene transforms', 
   assert.deepEqual(project.assets[0].dimensions, [32, 32, 1]);
   assert.deepEqual(project.assets[0].origin.map(Math.round), [3, 4, 5]);
   assert.deepEqual(new Set(Object.values(project.assets[0].cells)), new Set(['#ff0000', '#00ff00']));
+});
+
+test('solid fill retains every shell color and cannot propagate through a gap into a different enclosure', async () => {
+  const positions = ['0 0 0','1 0 0','1 1 0','0 1 0','0 0 1','1 0 1','1 1 1','0 1 1'];
+  const faces = [[1,4,3,2],[5,6,7,8],[1,2,6,5],[2,3,7,6],[3,4,8,7],[4,1,5,8]];
+  const block = (material, offset, shift) => [
+    `o ${material}`, `usemtl ${material}`,
+    ...positions.map((entry) => {
+      const [x, y, z] = entry.split(' ').map(Number);
+      return `v ${x + shift} ${y} ${z}`;
+    }),
+    ...faces.map((face) => `f ${face.map((index) => index + offset).join(' ')}`),
+  ];
+  const files = [
+    textFile('boxes.obj', ['mtllib boxes.mtl', ...block('red', 0, 0), ...block('green', 8, 1.5)].join('\n')),
+    textFile('boxes.mtl', 'newmtl red\nKd 1 0 0\nnewmtl green\nKd 0 1 0'),
+  ];
+  const { project: shell } = await voxelize({ files, resolution: 32, mode: 'shell' });
+  const { project: solid } = await voxelize({ files, resolution: 32, mode: 'solid' });
+  const a = solid.assets[0];
+  const cell = (point) => point.map((value, index) => Math.floor((value - a.origin[index]) / a.voxelSize)).join(',');
+  assert.equal(shell.assets[0].cells[cell([0.5, 0.5, 0.5])], undefined);
+  assert.equal(a.cells[cell([0.5, 0.5, 0.5])], '#ff0000');
+  assert.equal(a.cells[cell([2, 0.5, 0.5])], '#00ff00');
+  assert.equal(a.cells[cell([1.25, 0.5, 0.5])], undefined);
+  for (const [key, color] of Object.entries(shell.assets[0].cells)) assert.equal(a.cells[key], color, key);
+});
+
+test('indexed preview preserves row boundaries, face winding and colors', () => {
+  const geometry = buildVoxelGeometry({
+    origin: [2, 3, 4], dimensions: [2, 2, 1], voxelSize: 1, cells: { '1,0,0': '#ff0000', '0,1,0': '#00ff00' },
+  });
+  const { position, normal, color } = geometry.attributes;
+  assert.equal(position.count, 12 * 4);
+  assert.equal(geometry.index.count, 12 * 6);
+  assert.ok(geometry.index.array instanceof Uint16Array);
+  assert.deepEqual(new Set(Array.from({ length: color.count }, (_, i) => `${color.getX(i)},${color.getY(i)},${color.getZ(i)}`)), new Set(['1,0,0', '0,1,0']));
+  for (let i = 0; i < geometry.index.count; i += 3) {
+    const first = geometry.index.getX(i);
+    const a = new Vector3().fromBufferAttribute(position, first);
+    const b = new Vector3().fromBufferAttribute(position, geometry.index.getX(i + 1));
+    const c = new Vector3().fromBufferAttribute(position, geometry.index.getX(i + 2));
+    assert.ok(b.sub(a).cross(c.sub(a)).dot(new Vector3().fromBufferAttribute(normal, first)) > 0);
+  }
 });

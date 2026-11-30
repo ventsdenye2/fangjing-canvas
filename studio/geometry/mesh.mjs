@@ -4,13 +4,24 @@ import * as THREE from 'three';
 import { generateMergedFaces } from './voxel-surface.mjs';
 export function buildVoxelGeometry(asset) {
     const faces = generateMergedFaces(asset);
-    const positions = new Float32Array(faces.length * 18);
-    const normals = new Float32Array(faces.length * 18);
-    const colors = new Float32Array(faces.length * 18);
+    const vertices = faces.length * 4;
+    const positions = new Float32Array(vertices * 3);
+    const normals = new Float32Array(vertices * 3);
+    const colors = new Float32Array(vertices * 3);
+    const indices = vertices <= 65536 ? new Uint16Array(faces.length * 6) : new Uint32Array(faces.length * 6);
     const color = new THREE.Color();
-    const corners = [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]];
+    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
     let offset = 0;
-    for (const face of faces) {
+    for (let faceIndex = 0; faceIndex < faces.length; faceIndex++) {
+        const face = faces[faceIndex];
+        const start = faceIndex * 4;
+        const indexOffset = faceIndex * 6;
+        indices[indexOffset] = start;
+        indices[indexOffset + 1] = start + 1;
+        indices[indexOffset + 2] = start + 2;
+        indices[indexOffset + 3] = start;
+        indices[indexOffset + 4] = start + 2;
+        indices[indexOffset + 5] = start + 3;
         color.set(face.color);
         for (const [u, v] of corners) {
             for (let axis = 0; axis < 3; axis++) {
@@ -28,6 +39,7 @@ export function buildVoxelGeometry(asset) {
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
     geometry.computeBoundingSphere();
     return geometry;
 }

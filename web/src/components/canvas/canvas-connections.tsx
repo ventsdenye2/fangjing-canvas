@@ -1,11 +1,11 @@
-import type { MouseEvent as ReactMouseEvent } from "react";
+import { memo, type MouseEvent as ReactMouseEvent } from "react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { getConnectionEndpoint, nearestViewHandle } from "@/lib/canvas/canvas-node-geometry";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type ConnectionHandle, type Position } from "@/types/canvas";
 
-export function ConnectionPath({
+export const ConnectionPath = memo(function ConnectionPath({
     connection,
     from,
     to,
@@ -21,9 +21,9 @@ export function ConnectionPath({
     active: boolean;
     /** Multiview angle this connection feeds, shown as a chip at the midpoint. */
     label?: string;
-    onSelect: () => void;
-    onContextMenu?: (event: ReactMouseEvent<SVGPathElement>) => void;
-    onLabelClick?: (event: ReactMouseEvent<SVGGElement>) => void;
+    onSelect: (connectionId: string) => void;
+    onContextMenu?: (event: ReactMouseEvent<SVGPathElement>, connectionId: string) => void;
+    onLabelClick?: (event: ReactMouseEvent<SVGGElement>, connectionId: string) => void;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const start = getConnectionEndpoint(from, "source");
@@ -51,12 +51,12 @@ export function ConnectionPath({
                 style={{ cursor: "pointer", pointerEvents: "stroke" }}
                 onClick={(event) => {
                     event.stopPropagation();
-                    onSelect();
+                    onSelect(connection.id);
                 }}
                 onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
-                    onContextMenu?.(event);
+                    onContextMenu?.(event, connection.id);
                 }}
             />
             <path
@@ -72,7 +72,7 @@ export function ConnectionPath({
                     style={{ cursor: onLabelClick ? "pointer" : "default", pointerEvents: "auto" }}
                     onClick={(event) => {
                         event.stopPropagation();
-                        onLabelClick?.(event);
+                        onLabelClick?.(event, connection.id);
                     }}
                 >
                     <rect x={labelX - labelWidth / 2} y={labelY - 11} width={labelWidth} height={22} rx={11} fill={theme.toolbar.panel} stroke={active ? theme.node.activeStroke : theme.node.muted} strokeWidth={1} />
@@ -83,7 +83,7 @@ export function ConnectionPath({
             ) : null}
         </g>
     );
-}
+});
 
 export function ActiveConnectionPath({ node, handle, mouseWorld, target }: { node?: CanvasNodeData; handle: ConnectionHandle; mouseWorld: Position; target?: CanvasNodeData }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];

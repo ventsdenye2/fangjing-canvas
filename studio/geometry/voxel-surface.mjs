@@ -4,30 +4,50 @@ export const MAX_MERGED_QUADS = DEFAULT_RESOURCE_LIMITS.mergedQuads;
 /** Greedy same-color surface meshing with one bounded 2D mask at a time. */
 export function generateMergedFaces(asset) {
     const quads = [];
+    const keys = Object.keys(asset.cells);
+    if (!keys.length)
+        return quads;
     const limit = getResourceLimits().mergedQuads;
+    const [width, height, depth] = asset.dimensions;
+    const planeSize = width * height;
+    const strides = [1, width, planeSize];
+    const bitmap = new Uint8Array(Math.ceil(planeSize * depth / 8));
+    const occupied = new Uint32Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const first = key.indexOf(',');
+        const second = key.indexOf(',', first + 1);
+        const index = Number(key.slice(0, first)) + width * Number(key.slice(first + 1, second)) + planeSize * Number(key.slice(second + 1));
+        occupied[i] = index;
+        bitmap[index >>> 3] |= 1 << (index & 7);
+    }
+    const signs = [-1, 1];
     for (let axis = 0; axis < 3; axis++) {
         const uAxis = (axis + 1) % 3;
         const vAxis = (axis + 2) % 3;
         const columns = asset.dimensions[uAxis];
         const rows = asset.dimensions[vAxis];
-        // A sparse list of exposed cells for each plane/direction. Process axes
-        // separately so a high-resolution shell never needs a dense 3D mask.
+        // Exposure tests use one bit per location. Color lookup is needed only for exposed faces.
         const slices = new Map();
-        for (const key in asset.cells) {
-            const point = key.split(',').map(Number);
-            for (const sign of [-1, 1]) {
-                const neighbor = [...point];
-                neighbor[axis] += sign;
-                if (asset.cells[neighbor.join(',')])
+        const coordinate = [0, 0, 0];
+        const stride = strides[axis];
+        for (const index of occupied) {
+            coordinate[0] = index % width;
+            coordinate[1] = Math.floor(index / width) % height;
+            coordinate[2] = Math.floor(index / planeSize);
+            for (const sign of signs) {
+                const neighborAxis = coordinate[axis] + sign;
+                const neighbor = index + stride * sign;
+                if (neighborAxis >= 0 && neighborAxis < asset.dimensions[axis] && (bitmap[neighbor >>> 3] & (1 << (neighbor & 7))))
                     continue;
-                const plane = point[axis] + (sign > 0 ? 1 : 0);
+                const plane = coordinate[axis] + (sign > 0 ? 1 : 0);
                 const sliceKey = plane * 2 + (sign > 0 ? 1 : 0);
                 let slice = slices.get(sliceKey);
                 if (!slice) {
                     slice = [];
                     slices.set(sliceKey, slice);
                 }
-                slice.push(point[uAxis] + columns * point[vAxis]);
+                slice.push(coordinate[uAxis] + columns * coordinate[vAxis]);
             }
         }
         const mask = new Uint32Array(columns * rows);

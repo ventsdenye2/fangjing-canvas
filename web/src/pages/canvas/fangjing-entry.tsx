@@ -37,7 +37,7 @@ export function FangjingCanvasEntry({ legacy = false }: { legacy?: boolean }) {
                 setDestination(legacy ? "/canvas" : "/");
                 return;
             }
-            const { project } = await fjRequest<FjState>("/api/state");
+            const { project } = await fjRequest<FjState>("/api/state?summary=1");
             const boards = project.boards;
             const saved = rememberedBoard();
             const board =

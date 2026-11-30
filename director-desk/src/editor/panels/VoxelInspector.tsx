@@ -2,7 +2,8 @@ import { useState } from "react";
 import type { DirectorAssetRef, DirectorObject } from "../schema/directorProject";
 import { useDirectorStore } from "../store/directorStore";
 import { flushStudioDirector, reloadStudioDirector } from "../io/studioSync";
-import { downloadStudioResource, getSourceAssetIds, notifyVoxelError, refreshVoxelStudio, resolveInstanceModel, studioAction, useVoxelStudio, waitForVoxelJob, type VoxelResolution } from "../io/voxelStudio";
+import { getHostCanvasAssets } from "../io/hostBridge";
+import { downloadStudioResource, getSourceAssetIds, notifyVoxelError, refreshVoxelStudio, resolveInstanceModel, resolveVoxelCanvasOrigin, studioAction, useVoxelStudio, waitForVoxelJob, type VoxelResolution } from "../io/voxelStudio";
 
 const resolutions = [32, 64, 128, 256, 512] as const;
 const formats = ["glb", "vxlproj", "forgeax"] as const;
@@ -38,8 +39,9 @@ export function VoxelInspector({ object, source }: { object: DirectorObject; sou
     try {
       if (!await flushStudioDirector()) throw new Error("请先同步当前导演场景");
       const assetIds = object.voxel?.sourceAssetIds?.length ? object.voxel.sourceAssetIds : await getSourceAssetIds(source);
+      const origin = resolveVoxelCanvasOrigin(new URLSearchParams(window.location.search), source.hostSourceId, assetIds, getHostCanvasAssets());
       const result = await studioAction<{ jobId: string }>("voxel.submit", {
-        assetIds, resolution, mode, directorId, objectId: object.id, name: object.name,
+        assetIds, resolution, mode, directorId, objectId: object.id, name: object.name, ...origin,
       });
       setJobId(result.jobId);
       await waitForVoxelJob(result.jobId, job => {

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { DirectorAssetRef, DirectorObject } from "../schema/directorProject";
 import { useDirectorStore } from "../store/directorStore";
 import { flushStudioDirector, reloadStudioDirector } from "./studioSync";
+import type { HostCanvasAsset } from "./hostBridge";
 
 export type Vec = [number, number, number];
 export type VoxelNode = { id: string; name: string; assetId?: string; parentId?: string; visible: boolean; locked: boolean; position: Vec; rotation: Vec; scale: Vec };
@@ -43,7 +44,7 @@ export async function studioRequest<T>(path: string, body?: object) {
 }
 
 export function studioAction<T>(type: string, fields: object = {}) {
-  return studioRequest<{ result: T }>("/api/actions", { type, ...fields }).then(response => response.result);
+  return studioRequest<{ result: T }>("/api/actions?summary=1", { type, ...fields }).then(response => response.result);
 }
 
 let refreshPromise: Promise<StudioSummary> | undefined;
@@ -92,6 +93,17 @@ export async function getSourceAssetIds(asset: DirectorAssetRef) {
   if (!response.ok) throw new Error("无法读取原始模型");
   const blob = await response.blob();
   return (await importVoxelSources([new File([blob], asset.fileName, { type: blob.type })])).assetIds;
+}
+
+export function resolveVoxelCanvasOrigin(query: URLSearchParams, sourceNodeId: string | undefined, assetIds: string[], canvasAssets: HostCanvasAsset[]) {
+  const boardId = query.get("boardId");
+  const deskNodeId = query.get("instanceId");
+  if (!boardId || !deskNodeId) return {};
+  const models = canvasAssets.filter((asset) => asset.kind === "model");
+  const byResource = models.filter((asset) => asset.resourceId && assetIds.includes(asset.resourceId));
+  const source = models.find((asset) => asset.sourceNodeId === sourceNodeId)
+    ?? (byResource.length === 1 ? byResource[0] : undefined);
+  return { boardId, deskNodeId, sourceNodeId: source?.sourceNodeId ?? sourceNodeId };
 }
 
 export async function attachVoxelModel(modelId: string, options: { objectId?: string; name?: string; sourceAssetIds?: string[] } = {}) {

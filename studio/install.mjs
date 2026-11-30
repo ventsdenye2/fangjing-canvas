@@ -34,9 +34,9 @@ if(!args.includes('--register-only')){
  if(!npm)throw Error('Start through npm run setup -- --host=workbuddy (or chatgpt)');
  const prebuilt=args.includes('--prebuilt');
  if(prebuilt)await access(join(root,'web','dist','index.html'));
- const folders=prebuilt?['.','studio/geometry']:['.','studio/geometry','director-desk','web'];
+ const folders=prebuilt?['.','studio/geometry']:['.','studio/geometry','director-desk','voxel-editor','web'];
  for(const folder of folders)run(process.execPath,[npm,'ci','--include=optional',...(folder==='web'?['--legacy-peer-deps']:[]),'--no-audit','--no-fund'],resolve(root,folder));
- if(!prebuilt)for(const folder of ['director-desk','web'])run(process.execPath,[npm,'run','build'],resolve(root,folder));
+ if(!prebuilt)for(const folder of ['director-desk','voxel-editor','web'])run(process.execPath,[npm,'run','build'],resolve(root,folder));
 }
 const home=process.env.FANGJING_INSTALL_HOME||join(homedir(),'.fangjing-canvas');
 await mkdir(home,{recursive:true,mode:0o700});
