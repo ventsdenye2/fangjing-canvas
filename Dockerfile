@@ -1,3 +1,14 @@
+# voxel-editor 需要 esbuild 的架构可选依赖。使用 npm lockfile 在目标
+# Linux 架构安装 optionalDependencies，再把静态产物交给最终 web build。
+FROM node:22-bookworm-slim AS voxel-build
+
+WORKDIR /app/voxel-editor
+COPY voxel-editor/package.json voxel-editor/package-lock.json ./
+RUN npm ci --include=optional
+COPY voxel-editor ./
+COPY studio/geometry /app/studio/geometry
+RUN npm run build
+
 # 构建 Vite 前端产物。
 FROM oven/bun:1.3.13 AS web-build
 
@@ -7,6 +18,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache bun install --cache-dir=/
 COPY VERSION /app/VERSION
 COPY CHANGELOG.md /app/CHANGELOG.md
 COPY web ./
+COPY --from=voxel-build /app/web/public/voxel-editor ./public/voxel-editor
 
 # 构建导演台子应用并输出到 web/public/director-desk
 WORKDIR /app/director-desk
@@ -14,14 +26,6 @@ COPY director-desk/package.json director-desk/package-lock.json ./
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --cache-dir=/root/.bun/install/cache
 COPY director-desk ./
 COPY studio/geometry /app/studio/geometry
-RUN bun run build
-
-# 构建体素编辑器并输出到 web/public/voxel-editor。它直接复用仓库内的
-# geometry 运行时模块，必须在同一 root context 下提供 studio/geometry。
-WORKDIR /app/voxel-editor
-COPY voxel-editor/package.json voxel-editor/package-lock.json ./
-RUN --mount=type=cache,target=/root/.bun/install/cache bun install --no-save --ignore-scripts --cache-dir=/root/.bun/install/cache
-COPY voxel-editor ./
 RUN bun run build
 
 WORKDIR /app/web
