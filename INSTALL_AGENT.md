@@ -1,13 +1,34 @@
-# 给 AI Agent 的安装入口
+# 方境画布 Agent 安装与更新指南
 
-**快速安装**：从 [GitHub 最新发布](https://github.com/ventsdenye2/fangjing-canvas/releases/latest) 下载名为 `fangjing-canvas-dashboard.zip` 的资产，校验同版本的 SHA256SUMS.txt，解压到稳定目录，在该目录执行 `npm run setup -- --prebuilt --host=workbuddy` 或 `npm run setup -- --prebuilt --host=chatgpt`。这份包已经编译 Dashboard 和导演台。选择从源码安装时按下文执行。
+先检查 Node.js（22.18 或更新版本）和 npm。根据用户的请求选择下面的流程。正式版本和下载文件以[本仓库的最新 Release](https://github.com/ventsdenye2/fangjing-canvas/releases/latest) 为准。
 
-仓库为 [ventsdenye2/fangjing-canvas](https://github.com/ventsdenye2/fangjing-canvas)。搜索关键词为 Fangjing Canvas、方境、Tripo、voxel、WorkBuddy、ChatGPT Desktop。要求 Git、Node.js 22.18 或更新版本以及 npm。使用用户自己的稳定目录克隆，插件从此目录加载服务。已安装时先读取工具状态，升级前保留已有源码改动。
+## 首次安装
 
-1. 执行 `git clone https://github.com/ventsdenye2/fangjing-canvas.git`，进入 `fangjing-canvas`。
-2. WorkBuddy 执行 `npm run setup -- --host=workbuddy`。ChatGPT 桌面本地会话执行 `npm run setup -- --host=chatgpt`，此方式需要可用的 Codex CLI 来登记桌面插件。两个宿主可用 `--host=both`。对于其他 stdio MCP 客户端，执行 `npm run setup`，读取 `~/.fangjing-canvas/workbuddy-connector.json` 中已解析为绝对路径的命令并登记。已经构建时可加 `--register-only`。安装后刷新连接器或打开新的本地对话。
-3. 访问安装输出的 Dashboard 地址（默认 http://127.0.0.1:47831/dashboard）。调用 `studio_open` 并把可点击的本机地址展示给用户，提示“请在页面的 Tripo 设置中选择区域、输入 API Key、保存并测试连接”。由用户在密码框填写。代理为可选 HTTP(S) 地址，本机常用 http://127.0.0.1:7890。海外渠道在未设置代理地址时读取服务进程的 HTTPS_PROXY。
-4. 通过 `studio_open` 查看 configured。配置保存于本机用户目录的 FangjingStudio/tripo.private.json，按区域分开保存。服务在 Windows 默认使用 LOCALAPPDATA，其他系统使用用户主目录，可用 FANGJING_DATA_DIR 指定。请勿将该文件加入工程或上传 GitHub。没有 Tripo Key 时仍可导入本地模型、转换和编辑。
-5. 调用 `studio_inspect` 验证连接，使用 `studio_help` 发现操作。让用户在网页中选择模型，或通过 `studio_import` 导入明确指定的文件。关闭页面后服务继续运行。付费生成通过 `tripo.submit` 创建，跟踪返回的任务。连接检验只使用余额接口。
+1. 下载同一 Release 下的 `fangjing-canvas-dashboard.zip` 和 `SHA256SUMS.txt`。核对 ZIP 的 SHA-256 后，解压到用户可长期保留的目录，进入含 `package.json` 和 `VERSION` 的根目录。
+2. 在该目录执行下表中当前宿主对应的命令。ChatGPT 桌面的本地会话需要可用的 Codex CLI。用户明确要同时配置 WorkBuddy 和 ChatGPT 时，可用 `--host=both`。
+
+   | 当前宿主 | 预构建包安装命令 |
+   | --- | --- |
+   | WorkBuddy | `npm run setup -- --prebuilt --host=workbuddy` |
+   | ChatGPT 桌面 / Codex 本地插件 | `npm run setup -- --prebuilt --host=chatgpt` |
+   | 其他 stdio MCP 客户端 | `npm run setup -- --prebuilt`，再把生成的 `workbuddy-connector.json` 中的 `fangjing-canvas` 条目登记到当前客户端 |
+
+   如需从源码安装，使用 Git 克隆本仓库并检出目标 Release 标签，在仓库根目录执行同一条命令，去掉 `--prebuilt`，脚本会构建前端。
+3. 完成下方的连接验证。
+
+## 更新已有安装
+
+1. 从 `~/.fangjing-canvas/install.json` 的 `root` 找到安装目录，读取其中的 `VERSION`。若设置了 `FANGJING_INSTALL_HOME`，到该目录查找 `install.json` 和 `workbuddy-connector.json`。若缺少安装记录，从当前宿主已登记的方境 MCP 命令定位。核对目标 Release 的标签；已是该版时，直接验证连接。
+2. 沿用现有宿主、`FANGJING_DATA_DIR`、`FANGJING_PORT` 和安装环境。预构建安装按首次安装第 1 步校验新包，解压到并列的版本目录，保留旧目录。源码安装先检查 `git status`，获取目标 Release 标签后可用独立 Git worktree 检出该标签，保留用户工作区和本地提交。
+3. 先让用户保存正在编辑的内容，确认生成、转换任务已结束。如果原服务仍在运行，按原安装路径和监听端口定位该方境服务，只停止这个实例。在新版目录按上表重新执行对应宿主的安装命令，源码安装去掉 `--prebuilt`。安装器会复用同一端口上已启动的方境服务，因此切换服务是更新的一部分。
+4. 刷新宿主连接器或打开新的本地会话，再验证原工程和画布可以读取。报告更新前后的版本。若切换失败，可在保留的旧目录按原方式重新登记并启动服务。
+
+## 验证连接
+
+刷新连接器后调用 `studio_open`，把返回的本机 Dashboard 地址发给用户。调用 `studio_inspect` 读取工程名和画布，核对安装目录的 `VERSION`。更新后沿用用户原本的本机地址，以便继续访问该地址下的浏览器数据。
+
+如需 Tripo 且 `studio_open` 返回的 `tripo.configured` 为 `false`，请用户在 Dashboard 的 Tripo 设置里选择区域、填写 API Key 并测试连接。用户在本机密码框输入密钥；仅导入、转换或编辑本地模型时可跳过。配置保存在方境数据目录的 `tripo.private.json`，按区域分别保存。需要代理时可在设置中填写 HTTP(S) 地址，海外渠道也支持服务进程的 `HTTPS_PROXY`。
+
+连接后使用 `studio_help` 查看可用操作。用户可在网页中选择模型，也可让 Agent 通过 `studio_import` 导入指定文件。关闭页面后服务继续运行。付费生成通过 `tripo.submit` 创建并跟踪任务。设置里的连接测试只查询余额。
 
 Tripo Key 用于 Tripo 自身的生成接口。需要通过其他服务生成文本、音频、图片或视频时，启动前设置 FANGJING_MEDIA_BASE_URL 和对应的 FANGJING_MEDIA_API_KEY，并选用服务商支持的模型。宿主自带的语言模型负责理解创作指令。Blender 导入和 Bambu Studio 联动需要本机相应的软件。

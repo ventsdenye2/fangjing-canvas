@@ -2,15 +2,31 @@
 
 方境以无限画布作为入口。导入的素材进入共享资产库，可按需放到画布。生成 3D 模型或转为体素时，结果也会出现在发起操作的画布里，通过连线保留来源和制作顺序。选中画布模型，打开导演台，在同一个 3D 视图里摆放、转体素、上色、添加或擦除方块。编辑时可以选择修改当前实例或共享原件。体素转换内置于本机服务。
 
+### 让 Agent 安装或更新方境
+
+把对应的一句话复制给能操作你电脑终端的 Agent。仓库地址一起复制，在新对话里也能用。
+
+**首次安装**
+
+```text
+按 https://github.com/ventsdenye2/fangjing-canvas 的 README，帮我安装方境画布。
+```
+
+**更新已有安装**
+
+```text
+按 https://github.com/ventsdenye2/fangjing-canvas 的 README，帮我更新方境画布。
+```
+
+**给执行指令的 Agent** 请先读仓库当前的[安装与更新指南](INSTALL_AGENT.md)，按用户的桌面宿主操作。首次安装使用最新正式版。更新时先定位现有安装，沿用工程数据、端口和连接器配置。完成后用 `studio_open` 打开本机画布，用 `studio_inspect` 读取工程验证连接，并告诉用户版本和本机地址。
+
+### 画布与编辑器
+
 WorkBuddy、ChatGPT 桌面和标准 MCP 客户端使用同一工程，可以在自然语言对话中操作画布和导演台。现有场景可从资产库放到画布继续编辑。后台生成和转换通过通知报告结果，Agent 可自行维护项目笔记。
 
 双击画布里的体素节点会打开原版方境编辑器。按住左键拖动模型旋转视角，拖动空白处平移，滚轮缩放。短按模型使用当前笔刷。这里可以取色和使用历史颜色、改变笔刷大小、增删方块、缩放视图、移动和缩放物件。在「关卡」选中物件后，使用「3D 框选拆分」把选区拆分或复制成独立模型。保存时选择替换当前节点，或另存为一个与原节点连线的新版本。取消会丢弃本次模型编辑。
 
-**给 Agent 的安装指令**
-
-> 在 GitHub 找到 ventsdenye2/fangjing-canvas，按 INSTALL_AGENT.md 为当前桌面宿主安装。打开本机 Dashboard 提示我填写 Tripo API Key，然后读取工程验证连接。
-
-[安装与首次配置](INSTALL_AGENT.md) · [Agent 操作说明](studio/actions.md)
+[Agent 操作说明](studio/actions.md)
 
 <p align="center">
   <img src="web/public/logo.svg" width="96" alt="infinite-canvas logo">
@@ -95,7 +111,7 @@ Canvas Agent 把 3D 注册为一等生成工具 `canvas_generate_model3d`：仅�
 
 AI API Key、Base URL、画布、素材和生成记录默认保存在浏览器本地。
 
-### 让 AI 帮你安装、启动和连接
+### 单独开发上游 Infinite Canvas 时连接 Canvas Agent
 
 下载 [AI 启动连接说明](docs/setup-canvas.md)，把文件发给 Codex、Claude Code 等 AI，并附上：
 
