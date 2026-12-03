@@ -1,26 +1,46 @@
 import { MULTIVIEW_VIEWS, type MultiviewView } from "@/services/api/model3d-ops";
-import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type ConnectionHandle } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasMotionConnectionKind, type CanvasNodeData, type CanvasTargetPort, type ConnectionHandle, type Position } from "@/types/canvas";
 
-/** Vertical inset from the node top/bottom to the first/last of the four left-side view sockets. */
 const VIEW_HANDLE_INSET = 36;
+export const CONNECTION_HANDLE_HIT_RADIUS = 24;
+const CONNECTION_NODE_HIT_PADDING = 32;
+const MODEL_TARGET_PORTS: readonly CanvasTargetPort[] = [...MULTIVIEW_VIEWS, "skeleton", "animation"];
 
 export function isMultiviewView(value: string | undefined): value is MultiviewView {
     return Boolean(value && (MULTIVIEW_VIEWS as readonly string[]).includes(value));
 }
 
-/**
- * World Y of a 3D node's left-side view socket. Four sockets sit in a vertical stack (front / left / back / right)
- * so a drag can land on one angle the way a Shader Editor input does, rather than sharing a single mid-left handle.
- */
-export function getViewHandleY(node: CanvasNodeData, view: MultiviewView) {
-    const index = MULTIVIEW_VIEWS.indexOf(view);
-    const span = Math.max(node.height - VIEW_HANDLE_INSET * 2, 0);
-    const step = MULTIVIEW_VIEWS.length > 1 ? span / (MULTIVIEW_VIEWS.length - 1) : 0;
-    return node.position.y + VIEW_HANDLE_INSET + index * step;
+export function isMotionConnectionKind(value: string | undefined): value is CanvasMotionConnectionKind {
+    return value === "skeleton" || value === "animation";
 }
 
-export function nearestViewHandle(node: CanvasNodeData, worldY: number): MultiviewView {
-    return MULTIVIEW_VIEWS.reduce((best, view) => (Math.abs(getViewHandleY(node, view) - worldY) < Math.abs(getViewHandleY(node, best) - worldY) ? view : best), MULTIVIEW_VIEWS[0]);
+// Keep in step with Studio's model.editVersion so a board sync and a local confirmation share the same edge.
+export function motionEdgeId(fromNodeId: string, toNodeId: string, kind: CanvasMotionConnectionKind) {
+    return `motion:${kind}:${encodeURIComponent(fromNodeId)}:${encodeURIComponent(toNodeId)}`;
+}
+
+export function getCanvasTargetPorts(node: CanvasNodeData): readonly (CanvasTargetPort | undefined)[] {
+    if (node.type === CanvasNodeType.Model3d) return MODEL_TARGET_PORTS;
+    if (node.type === CanvasNodeType.Group || isMotionConnectionKind(node.type)) return [];
+    return [undefined];
+}
+
+export function getConnectionPort(connection: Pick<CanvasConnection, "kind" | "toHandle">) {
+    return isMotionConnectionKind(connection.kind) ? connection.kind : connection.toHandle;
+}
+
+function getModelPortY(node: CanvasNodeData, port: CanvasTargetPort) {
+    const inset = Math.min(node.height / 4, VIEW_HANDLE_INSET);
+    const step = (node.height - inset * 2) / (MODEL_TARGET_PORTS.length - 1);
+    return node.position.y + inset + MODEL_TARGET_PORTS.indexOf(port) * step;
+}
+
+export function nearestTargetPort(node: CanvasNodeData, worldY: number, ports = getCanvasTargetPorts(node)) {
+    return ports.reduce<CanvasTargetPort | undefined>((best, port) => {
+        const y = getConnectionEndpoint(node, "target", port).y;
+        const bestY = getConnectionEndpoint(node, "target", best).y;
+        return best === undefined || Math.abs(y - worldY) < Math.abs(bestY - worldY) ? port : best;
+    }, undefined);
 }
 
 export function nodeBounds(nodes: CanvasNodeData[]) {
@@ -153,30 +173,23 @@ export function findContainingGroupId(node: CanvasNodeData, nodes: CanvasNodeDat
     );
 }
 
-export function getConnectionTargetAnchor(node: CanvasNodeData, current: ConnectionHandle, worldY?: number) {
-    const view = current.view || (node.type === CanvasNodeType.Model3d && current.handleType === "source" && worldY != null ? nearestViewHandle(node, worldY) : undefined);
-    return {
-        x: current.handleType === "source" ? node.position.x : node.position.x + node.width,
-        y: view && node.type === CanvasNodeType.Model3d ? getViewHandleY(node, view) : node.position.y + node.height / 2,
-    };
-}
-
-export function getConnectionEndpoint(node: CanvasNodeData, side: "source" | "target", view?: MultiviewView) {
+export function getConnectionEndpoint(node: CanvasNodeData, side: "source" | "target", port?: CanvasTargetPort) {
     return {
         x: side === "source" ? node.position.x + node.width : node.position.x,
-        y: view && node.type === CanvasNodeType.Model3d && side === "target" ? getViewHandleY(node, view) : node.position.y + node.height / 2,
+        y: port && node.type === CanvasNodeType.Model3d && side === "target" ? getModelPortY(node, port) : node.position.y + node.height / 2,
     };
 }
 
-/**
- * Resolve a drag between two nodes into the connection it should create, or null when the pair cannot connect.
- * The return is annotated rather than inferred: the branches below each build a differently shaped literal, and an
- * inferred union leaves `kind` and `toHandle` absent from some members, so callers cannot destructure them.
- */
-export function normalizeConnection(firstNodeId: string, secondNodeId: string, nodes: CanvasNodeData[], firstHandleType: "source" | "target", view?: MultiviewView): Omit<CanvasConnection, "id"> | null {
-    const first = nodes.find((node) => node.id === firstNodeId);
-    const second = nodes.find((node) => node.id === secondNodeId);
+export function normalizeConnection(first: CanvasNodeData | undefined, second: CanvasNodeData | undefined, firstHandleType: "source" | "target", port?: CanvasTargetPort): Omit<CanvasConnection, "id"> | null {
     if (!first || !second || first.id === second.id) return null;
+    const output = firstHandleType === "source" ? first : second;
+    const input = firstHandleType === "source" ? second : first;
+    if (isMotionConnectionKind(output.type)) {
+        if (input.type !== CanvasNodeType.Model3d || (port && port !== output.type)) return null;
+        return { fromNodeId: output.id, toNodeId: input.id, kind: output.type };
+    }
+    if (isMotionConnectionKind(input.type) || isMotionConnectionKind(port)) return null;
+    if (port && output.type !== CanvasNodeType.Image && output.type !== CanvasNodeType.Group) return null;
     // A group is a source, never a generation target. Dragging out of a 3D socket onto a group still means the group feeds the 3D node.
     if (second.type === CanvasNodeType.Group) {
         if (firstHandleType === "target" && first.type === CanvasNodeType.Model3d) return { fromNodeId: second.id, toNodeId: first.id };
@@ -189,8 +202,66 @@ export function normalizeConnection(firstNodeId: string, secondNodeId: string, n
     if (first.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id, kind: "parameter" as const };
     // Dragging out of a 3D view socket toward an image still means the image feeds that socket.
     if (firstHandleType === "target" && first.type === CanvasNodeType.Model3d && second.type !== CanvasNodeType.Model3d) {
-        return { fromNodeId: second.id, toNodeId: first.id, ...(view && second.type !== CanvasNodeType.Group ? { toHandle: view } : {}) };
+        return { fromNodeId: second.id, toNodeId: first.id, ...(port ? { toHandle: port } : {}) };
     }
-    const toHandle = second.type === CanvasNodeType.Model3d && first.type !== CanvasNodeType.Group ? view : undefined;
+    const toHandle = second.type === CanvasNodeType.Model3d && first.type !== CanvasNodeType.Group ? port : undefined;
     return { fromNodeId: first.id, toNodeId: second.id, ...(toHandle ? { toHandle } : {}) };
+}
+
+export type ConnectionDropTarget = {
+    nodeId: string | null;
+    isNearNode: boolean;
+    connection: Omit<CanvasConnection, "id"> | null;
+};
+
+export function findConnectionDropTarget(
+    world: Position,
+    scale: number,
+    current: ConnectionHandle,
+    nodes: CanvasNodeData[],
+    hasSourceHandle: (node: CanvasNodeData) => boolean,
+): ConnectionDropTarget {
+    const first = nodes.find((node) => node.id === current.nodeId);
+    const side = current.handleType === "source" ? "target" : "source";
+    const handleRadius = CONNECTION_HANDLE_HIT_RADIUS / scale;
+    const padding = CONNECTION_NODE_HIT_PADDING / scale;
+    let result: ConnectionDropTarget = { nodeId: null, isNearNode: false, connection: null };
+    let bestPriority = Number.POSITIVE_INFINITY;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    for (let index = nodes.length - 1; index >= 0; index--) {
+        const node = nodes[index];
+        const { x, y } = node.position;
+        const inside = world.x >= x && world.x <= x + node.width && world.y >= y && world.y <= y + node.height;
+        const near = world.x >= x - padding && world.x <= x + node.width + padding && world.y >= y - padding && world.y <= y + node.height + padding;
+        if (!near) continue;
+        result.isNearNode = true;
+        const ports = side === "target" ? getCanvasTargetPorts(node) : hasSourceHandle(node) ? [undefined] : [];
+        let hitsPort = false;
+        for (const port of ports) {
+            const anchor = getConnectionEndpoint(node, side, port);
+            const distance = (world.x - anchor.x) ** 2 + (world.y - anchor.y) ** 2;
+            if (distance > handleRadius ** 2) continue;
+            hitsPort = true;
+            if (bestPriority === 0 && distance >= bestDistance) continue;
+            const connection = normalizeConnection(first, node, current.handleType, current.port ?? port);
+            // An explicit socket hit takes precedence even when it rejects the source.
+            // Otherwise an overlapping socket can accept a drop aimed at its neighbour.
+            result = { nodeId: connection ? node.id : null, isNearNode: true, connection };
+            bestPriority = 0;
+            bestDistance = distance;
+        }
+
+        const priority = inside ? 1 : 2;
+        if (hitsPort || priority >= bestPriority || (side === "source" && !hasSourceHandle(node))) continue;
+        const port = side === "target" && node.type === CanvasNodeType.Model3d && first?.type === CanvasNodeType.Image
+            ? nearestTargetPort(node, world.y, MULTIVIEW_VIEWS)
+            : current.port;
+        const connection = normalizeConnection(first, node, current.handleType, port);
+        if (connection) {
+            result = { nodeId: node.id, isNearNode: true, connection };
+            bestPriority = priority;
+        }
+    }
+    return result;
 }

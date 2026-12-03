@@ -86,6 +86,23 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (req.method === 'GET' && pathname === '/api/health') return json(res, { service: 'fangjing-canvas' });
             if (req.method === 'GET' && pathname === '/api/state') return json(res, await service.view({ summary: url.searchParams.get('summary') === '1' }));
             if (req.method === 'GET' && pathname === '/api/library') return json(res, service.library());
+            if (req.method === 'POST' && pathname === '/api/voxel/preview') {
+                const controller = new AbortController();
+                res.once('close', () => controller.abort());
+                const chunks = [];
+                let length = 0;
+                for await (const chunk of req) {
+                    chunks.push(chunk);
+                    length += chunk.length;
+                }
+                const body = Buffer.alloc(length);
+                let offset = 0;
+                for (const chunk of chunks) offset += chunk.copy(body, offset);
+                const bytes = await service.previewDraft(body, controller.signal);
+                if (res.destroyed) return;
+                res.writeHead(200, { 'Content-Type': 'model/gltf-binary', 'Content-Length': bytes.byteLength, 'Cache-Control': 'no-store' });
+                return res.end(bytes);
+            }
             if (req.method === 'POST' && pathname === '/api/voxel/editor-convert') {
                 const { files, resolution, mode, name } = await jsonBody(req);
                 if (!Array.isArray(files) || !files.length || files.some(file => !file || typeof file.name !== 'string' || typeof file.data !== 'string')) fail('模型文件无效');
@@ -189,6 +206,7 @@ export async function createStudioServer({ dataDir = defaultDataDir(), webDir = 
             if (pathname === '/api' || pathname.startsWith('/api/') || !['HEAD', 'GET'].includes(req.method)) fail('Route not found', 404);
             return await serveWeb(req, res, webDir, pathname);
         } catch (error) {
+            if (res.destroyed) return;
             if (res.headersSent) return res.destroy();
             const status = error instanceof URIError ? 400 : error.status || 500;
             if (status === 500) console.error(error);

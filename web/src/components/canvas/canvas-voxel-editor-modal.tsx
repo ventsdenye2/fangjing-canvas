@@ -3,7 +3,10 @@ import { Alert, Button, Modal, Spin } from "antd";
 import { fjRequest } from "@/services/api/fangjing";
 import type { CanvasNodeData } from "@/types/canvas";
 
-type EditorProps = { boardId: string; node: CanvasNodeData | null; onClose: () => void; onSaved?: (nodeId: string) => void };
+import type { Rig } from "@/lib/canvas/rig-motion";
+import type { VoxelDraft } from "@/lib/canvas/rig-binding";
+
+type EditorProps = { bindingRig?: Rig; onDraft?: (project:VoxelDraft)=>void; boardId: string; node: CanvasNodeData | null; onClose: () => void; onSaved?: (nodeId: string) => void };
 type Mode = "current" | "new";
 type SavedModel = { project: { updatedAt: string; name?: string } };
 const editorPath = "/voxel-editor/?embedded=canvas";
@@ -15,7 +18,7 @@ export function CanvasVoxelEditorModal({ node, ...props }: EditorProps) {
     return <EditorDialog key={`${props.boardId}:${node.id}:${modelId}`} {...props} node={node} modelId={modelId} />;
 }
 
-function EditorDialog({ boardId, node, modelId, onClose, onSaved }: Omit<EditorProps, "node"> & { node: CanvasNodeData; modelId: string }) {
+function EditorDialog({ boardId, node, modelId, onClose, onSaved, bindingRig, onDraft }: Omit<EditorProps, "node"> & { node: CanvasNodeData; modelId: string }) {
     const frame = useRef<HTMLIFrameElement>(null);
     const sessionId = useRef(crypto.randomUUID());
     const pending = useRef<{ requestId: string; mode: Mode } | null>(null);
@@ -35,7 +38,7 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved }: Omit<EditorP
         const initialize = () => {
             if (!active || !childReady || !original || initialized || !frame.current?.contentWindow) return;
             initialized = true;
-            frame.current.contentWindow.postMessage({ type: `${eventPrefix}open`, sessionId: sessionId.current, project: original }, origin);
+            frame.current.contentWindow.postMessage({ type: `${eventPrefix}open`, sessionId: sessionId.current, project: original, bindingRig }, origin);
             setReady(true);
         };
         async function receive(event: MessageEvent) {
@@ -59,6 +62,7 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved }: Omit<EditorP
                 setBusy(null);
                 return;
             }
+            if (onDraft) { setBusy(null); onDraft(editedProject); return; }
             setBusy("write");
             try {
                 const { result } = await fjRequest<{ result: { nodeId: string } }>("/api/actions", "POST", {
@@ -87,7 +91,7 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved }: Omit<EditorP
             pending.current = null;
             window.removeEventListener("message", receive);
         };
-    }, [boardId, modelId, node.id, node.title]);
+    }, [boardId, modelId, node.id, node.title, bindingRig, onDraft]);
 
     function save(mode: Mode) {
         if (!ready || busy || editorBusy || pending.current || !frame.current?.contentWindow) return;
@@ -101,7 +105,7 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved }: Omit<EditorP
     return <Modal
         title={`编辑体素 · ${node.title || "体素模型"}`} open centered width="calc(100vw - 32px)" zIndex={1200}
         onCancel={onClose} maskClosable={false} closable={busy !== "write"} keyboard={busy !== "write"}
-        footer={[
+        footer={onDraft ? [<Button key="cancel" onClick={onClose}>取消</Button>,<Button key="draft" type="primary" disabled={!ready || !!busy || editorBusy} onClick={()=>save("current")}>使用此绑定预览</Button>] : [
             <Button key="cancel" disabled={busy === "write"} onClick={onClose}>取消</Button>,
             <Button key="current" disabled={!ready || Boolean(busy) || editorBusy} onClick={() => save("current")}>替换当前节点</Button>,
             <Button key="new" type="primary" disabled={!ready || Boolean(busy) || editorBusy} onClick={() => save("new")}>保存为新节点</Button>,

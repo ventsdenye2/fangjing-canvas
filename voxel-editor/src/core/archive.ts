@@ -1,8 +1,8 @@
 import {zipSync, unzipSync, strToU8, strFromU8} from 'fflate';
-import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
-import {buildProjectScene} from './mesh';
+import {encodeSceneGlb} from '../../../studio/geometry/mesh.mjs';
 import {assertBudget, getResourceLimits, type ResourceLimits} from './resource-limits';
 import type {Project, SceneNode, SourceFile} from './types';
+import {validateAssetRig} from '../../../studio/geometry/rig.mjs';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -33,6 +33,7 @@ export function validateProject(value: unknown, limits: ResourceLimits = getReso
       const parts = key.split(',');
       assert(parts.length === 3 && parts.every((n, i) => /^(0|[1-9]\d*)$/.test(n) && Number(n) < a.dimensions[i]) && typeof a.cells[key] === 'string' && /^#[0-9a-f]{6}$/i.test(a.cells[key]), 'Invalid cell');
     }
+    validateAssetRig(a, cellCount);
   }
   const nodes = new Map<string, SceneNode>();
   for (const n of p.nodes) {
@@ -231,5 +232,5 @@ export function decodeProject(bytes: Uint8Array | ArrayBuffer, limits: ResourceL
 
 export async function exportSceneGlb(project: Project): Promise<ArrayBuffer> {
   validateProject(project);
-  return await new GLTFExporter().parseAsync(buildProjectScene(project), {binary: true, onlyVisible: true}) as ArrayBuffer;
+  return await encodeSceneGlb(project, getResourceLimits().mergedQuads);
 }

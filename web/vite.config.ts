@@ -9,7 +9,7 @@ import { parseChangelog } from "./src/lib/release";
 const webDir = dirname(fileURLToPath(import.meta.url));
 const localVersion = readFileSync(resolve(webDir, "../VERSION"), "utf8").trim() || "dev";
 const localChangelog = readFileSync(resolve(webDir, "../CHANGELOG.md"), "utf8");
-const studioApiPath = "^/api/(health|state|actions|events|library|resources|models|boards|directors|docs|bambu|tripo|creative)(/|\\?|$)";
+const studioApiPath = "^/api/(health|state|actions|events|library|resources|models|boards|directors|docs|bambu|tripo|creative|voxel)(/|\\?|$)";
 const studioApi = new RegExp(studioApiPath);
 
 function loopbackStudioApi(): Plugin {

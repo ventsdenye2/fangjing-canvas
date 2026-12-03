@@ -12,7 +12,11 @@ export default defineConfig({
     host: "127.0.0.1",
     fs: {
       // fileURLToPath, not URL.pathname: on Windows the pathname is "/D:/…" and Vite turns it into "D:/D:/…".
-      allow: [fileURLToPath(new URL(".", import.meta.url)), fileURLToPath(new URL("../模型库", import.meta.url))],
+      allow: [
+        fileURLToPath(new URL(".", import.meta.url)),
+        fileURLToPath(new URL("../模型库", import.meta.url)),
+        fileURLToPath(new URL("../studio/geometry", import.meta.url)),
+      ],
     },
   },
   build: {

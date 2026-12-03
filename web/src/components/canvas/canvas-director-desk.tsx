@@ -65,8 +65,10 @@ function listCanvasAssets(nodes: CanvasNodeData[]): DirectorDeskCanvasAsset[] {
 
 function modelFileName(node: CanvasNodeData) {
     const title = node.title || "model";
-    if (/\.(glb|gltf|fbx|obj)$/i.test(title)) return title;
-    return `${title}.${MODEL_EXTENSIONS[node.metadata?.mimeType || ""] || "glb"}`;
+    const suffix = /\.(glb|gltf|fbx|obj)$/i;
+    const format = MODEL_EXTENSIONS[node.metadata?.mimeType || ""];
+    if (format) return `${title.replace(suffix, "")}.${format}`;
+    return suffix.test(title) ? title : `${title}.glb`;
 }
 
 export function CanvasDirectorDeskNodeContent({ node }: { node: CanvasNodeData }) {

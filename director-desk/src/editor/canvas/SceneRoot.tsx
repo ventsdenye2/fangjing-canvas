@@ -1,12 +1,13 @@
 import { Html, Line, TransformControls, type TransformControlsProps } from "@react-three/drei";
 import { useLoader, type ThreeEvent } from "@react-three/fiber";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Box3, LoadingManager, Matrix4, Quaternion, Vector3, type Group, type Object3D } from "three";
+import { AnimationMixer, Box3, LoadingManager, LoopOnce, Matrix4, Quaternion, Vector3, type AnimationClip, type Group, type Object3D } from "three";
 import type { TransformControls as TransformControlsImpl } from "three-stdlib";
 import { FBXLoader } from "three/examples/jsm/loaders/FBXLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
+import { clone as cloneSkeleton } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type {
   DirectorAssetRef,
   DirectorCameraShot,
@@ -24,6 +25,7 @@ import type { TransformMode } from "../store/directorStore";
 import { useDirectorStore } from "../store/directorStore";
 import { CharacterModel } from "../runtime/CharacterModel";
 import { VoxelSceneModel } from "../runtime/VoxelSceneModel";
+import { useAnimationPlayer } from "../runtime/objectAnimation";
 import { useVoxelStudio } from "../io/voxelStudio";
 import { getGroundedLabelY } from "../runtime/mannequin/bodyTypes";
 import { getUE4GroundedLabelY } from "../runtime/ue4Mannequin/ue4MannequinRig";
@@ -401,27 +403,58 @@ function TexturedObjModel({ url, companionIds }: { url: string; companionIds: st
   return object ? <NormalizedImportedObject object={object} /> : <ObjModel url={url} />;
 }
 
-function GltfModel({ url }: { url: string }) {
+function GltfModel({ url, objectId }: { url: string; objectId: string }) {
   const gltf = useLoader(GLTFLoader, url);
-
-  return <NormalizedImportedObject object={gltf.scene} />;
+  const runtime = useMemo(() => {
+    const root = cloneSkeleton(gltf.scene);
+    const sourceNodes: Object3D[] = [];
+    gltf.scene.traverse(node => sourceNodes.push(node));
+    let index = 0;
+    root.traverse(node => { if (!node.name) node.name = sourceNodes[index].uuid; index++; });
+    root.updateMatrixWorld(true);
+    return { root, normalization: getImportedModelNormalization(new Box3().setFromObject(root)), mixer: new AnimationMixer(root), clipIndex: -1 };
+  }, [gltf.scene]);
+  useEffect(() => () => {
+    runtime.mixer.stopAllAction();
+    runtime.mixer.uncacheRoot(runtime.root);
+    runtime.root.traverse(node => {
+      if ('isSkinnedMesh' in node && 'skeleton' in node) (node.skeleton as { dispose(): void }).dispose();
+    });
+  }, [runtime]);
+  useAnimationPlayer(objectId, url, gltf.animations, (clip, index, time) => {
+    if (runtime.clipIndex !== index) {
+      runtime.mixer.stopAllAction();
+      runtime.clipIndex = index;
+    }
+    if (!clip) return;
+    const action = runtime.mixer.clipAction(clip as AnimationClip);
+    action.setLoop(LoopOnce, 1);
+    action.clampWhenFinished = true;
+    action.paused = false;
+    action.enabled = true;
+    action.play();
+    runtime.mixer.setTime(time);
+  });
+  return <group position={runtime.normalization.position} scale={runtime.normalization.scale}><primitive object={runtime.root} /></group>;
 }
 
 function ImportedModel({
   fileName,
   url,
   companionIds,
+  objectId,
 }: {
   fileName: string;
   url: string;
   companionIds?: string[];
+  objectId: string;
 }) {
   if (!url) return null;
   if (/\.fbx$/i.test(fileName)) return <FbxModel url={url} />;
   if (/\.obj$/i.test(fileName)) return companionIds && companionIds.length > 1
     ? <TexturedObjModel url={url} companionIds={companionIds} />
     : <ObjModel url={url} />;
-  if (/\.(glb|gltf)$/i.test(fileName)) return <GltfModel url={url} />;
+  if (/\.(glb|gltf)$/i.test(fileName)) return <GltfModel url={url} objectId={objectId} />;
   return null;
 }
 
@@ -566,7 +599,7 @@ function ObjectSceneNode({
         <VoxelSceneModel object={item} normalize={getImportedModelNormalization} />
       ) : isImportedModel && asset ? (
         <Suspense fallback={null}>
-          <ImportedModel fileName={asset.fileName} url={asset.url} companionIds={asset.studioAssetIds} />
+          <ImportedModel fileName={asset.fileName} url={asset.url} companionIds={asset.studioAssetIds} objectId={item.id} />
         </Suspense>
       ) : item.kind === "character" ? (
         <>

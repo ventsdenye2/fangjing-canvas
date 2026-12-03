@@ -317,3 +317,25 @@ it("lists canvas assets sent by the host without adding them to the scene", asyn
   expect(useDirectorStore.getState().project.assets.some((asset) => asset.hostSourceId === "node_model")).toBe(false);
   unsubscribe();
 });
+
+it("refreshes the model source for placed objects from the canvas library", async () => {
+  initDirectorDeskHostBridge();
+  await settle();
+  const model = { sourceNodeId: "node_model", kind: "model", fileName: "model.glb", name: "Model" };
+  window.dispatchEvent(new MessageEvent("message", {
+    data: { type: "storyai:director-desk-model", payload: { ...model, url: "/api/resources/original", resourceId: "original" } }, origin: window.location.origin,
+  }));
+  await settle();
+  const before = useDirectorStore.getState().project;
+  const assetId = before.assets.find(asset => asset.hostSourceId === model.sourceNodeId)?.id;
+  const objectIds = before.objects.filter(object => object.assetRefId === assetId).map(object => object.id);
+  expect(objectIds).toHaveLength(1);
+
+  window.dispatchEvent(new MessageEvent("message", {
+    data: { type: "storyai:director-desk-assets", payload: { assets: [{ ...model, url: "blob:rebound" }] } }, origin: window.location.origin,
+  }));
+  await settle();
+  const after = useDirectorStore.getState().project;
+  expect(after.objects.filter(object => object.assetRefId === assetId).map(object => object.id)).toEqual(objectIds);
+  expect(after.assets.find(asset => asset.id === assetId)).toMatchObject({ url: "blob:rebound", studioAssetIds: [] });
+});

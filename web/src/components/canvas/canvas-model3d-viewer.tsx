@@ -250,6 +250,7 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
     const [mode, setMode] = useState<Model3dViewerMode>("shaded");
     const [boneCount, setBoneCount] = useState(0);
     const [clipNames, setClipNames] = useState<string[]>([]);
+    const seekRef = useRef<HTMLInputElement>(null);
     const [activeClip, setActiveClip] = useState(0);
     const [playing, setPlaying] = useState(true);
 
@@ -468,6 +469,8 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
                         // An animating rig changes every frame; damping settles over several.
                         const animating = Boolean(mixerRef.current && actionsRef.current.some((action: any) => action.isRunning?.()));
                         if (animating && wasAnimating) mixerRef.current.update(delta);
+                        const action = actionsRef.current.find((item) => item.isScheduled());
+                        if (seekRef.current && action) seekRef.current.value = String(action.time);
                         wasAnimating = animating;
                         const moved = controls.update();
                         if (dirty || animating || moved) {
@@ -621,6 +624,9 @@ export function CanvasModel3dViewer({ src, poster, theme, interactive, mimeType,
                                         ))}
                                     </select>
                                 ) : null}
+                                {clipNames.length === 1 && <span className="text-xs">{clipNames[0]}</span>}
+                                <input ref={seekRef} aria-label="动画进度" type="range" min={0} step="any" max={actionsRef.current[activeClip]?.getClip().duration || 1}
+                                    onChange={event => { const action = actionsRef.current[activeClip]; if (action) { action.time = Number(event.target.value); mixerRef.current?.update(0); invalidateRef.current?.(); } }} />
                                 <button
                                     type="button"
                                     title={t(playing ? "canvas.model3d.pause" : "canvas.model3d.play")}

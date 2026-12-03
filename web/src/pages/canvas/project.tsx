@@ -93,7 +93,12 @@ import { BUILTIN_MULTIVIEW_VIEWS, multiviewDelay, multiviewPrompt, retryAfterSec
 import { splitModel3dParts } from "@/lib/canvas/canvas-model3d-parts";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, buildModel3dGenerationMetadata, createCanvasNode, imageMetadata, model3dMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
-import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, getConnectionEndpoint, getConnectionTargetAnchor, getGroupWrapRect, nearestViewHandle, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findConnectionDropTarget, findContainingGroupId, findGroupDropTarget, getConnectionEndpoint, getConnectionPort, getGroupWrapRect, isMotionConnectionKind, motionEdgeId, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { RigBindingDialog } from "@/components/canvas/rig-binding-dialog";
+import { RigRestView } from "@/components/canvas/rig-rest-view";
+import { extractRigNodes } from "@/components/canvas/rig-import";
+import { useMotionBindings, inputsChanged } from "./use-motion-bindings";
+import { motionInputs } from "@/lib/canvas/rig-binding";
 import {
     assignMultiviewViews,
     nodesWithSocketViews,
@@ -143,6 +148,7 @@ import {
     type CanvasNodeText,
     type CanvasNodeMetadata,
     type CanvasNodeTypeId,
+    type CanvasTargetPort,
     type ConnectionHandle,
     type ContextMenuState,
     type Position,
@@ -158,12 +164,6 @@ registerBuiltinNodes();
 type CanvasClipboard = {
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
-};
-
-type ConnectionDropTarget = {
-    nodeId: string | null;
-    isNearNode: boolean;
-    view?: MultiviewView;
 };
 
 type CanvasHistoryEntry = Pick<CanvasClipboard, "nodes" | "connections"> & {
@@ -184,8 +184,6 @@ const VIDEO_NODE_MAX_WIDTH = 420;
 const VIDEO_NODE_MAX_HEIGHT = 420;
 // Stable empty reference array prevents `... || []` from invalidating CanvasNode's React.memo on every render.
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
-const CONNECTION_HANDLE_HIT_RADIUS = 40;
-const CONNECTION_NODE_HIT_PADDING = 32;
 const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
@@ -251,6 +249,9 @@ function InfiniteCanvasPage() {
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const uploadTargetRef = useRef<{ nodeId?: string; position?: Position } | null>(null);
+    const motionPickerRef = useRef<HTMLInputElement>(null);
+    const motionPickerTarget = useRef<CanvasNodeData | null>(null);
+    const importingMotionCards = useRef(new Set<string>());
     const clipboardRef = useRef<CanvasClipboard | null>(null);
     const historyRef = useRef<{ past: CanvasHistoryEntry[]; future: CanvasHistoryEntry[] }>({ past: [], future: [] });
     const lastHistoryRef = useRef<CanvasHistoryEntry | null>(null);
@@ -258,7 +259,6 @@ function InfiniteCanvasPage() {
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const applyingHistoryRef = useRef(false);
     const historyPausedRef = useRef(false);
-    const didInitialCenterRef = useRef(false);
     const rafRef = useRef<number | null>(null);
     const latestDragPoint = useRef<{ x: number; y: number; altKey: boolean } | null>(null);
     const nodeDraggingRef = useRef(false);
@@ -309,7 +309,8 @@ function InfiniteCanvasPage() {
     const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
     const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
     const [connectingParams, setConnectingParams] = useState<ConnectionHandle | null>(null);
-    const [connectionTargetNodeId, setConnectionTargetNodeId] = useState<string | null>(null);
+    const [connectionDropTarget, setConnectionDropTarget] = useState<ReturnType<typeof findConnectionDropTarget> | null>(null);
+    const [pendingRigBinding, setPendingRigBinding] = useState<{ projectId: string; edge: Omit<CanvasConnection, "id"> } | null>(null);
     const [pendingConnectionCreate, setPendingConnectionCreate] = useState<PendingConnectionCreate | null>(null);
     const [mouseWorld, setMouseWorld] = useState<Position>({ x: 0, y: 0 });
     const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
@@ -334,6 +335,7 @@ function InfiniteCanvasPage() {
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [decomposeNodeId, setDecomposeNodeId] = useState<string | null>(null);
     const [model3dOpTarget, setModel3dOpTarget] = useState<{ nodeId: string; op: Model3dOpId } | null>(null);
+    const [completedRigAsset,setCompletedRigAsset]=useState<{id:string;key:string}|null>(null);
     const [voxelTarget, setVoxelTarget] = useState<CanvasNodeData | null>(null);
     const [voxelResolution, setVoxelResolution] = useState(64);
     const [voxelMode, setVoxelMode] = useState("shell");
@@ -343,9 +345,21 @@ function InfiniteCanvasPage() {
         if (!voxelTarget || submittingVoxel) return;
         setSubmittingVoxel(true);
         try {
-            const assetId = await resolveStudioModelResource(voxelTarget, new AbortController().signal);
+            const current=nodesRef.current.find(n=>n.id===voxelTarget.id) ?? voxelTarget;
+            if(inputsChanged(current,motionInputs(current.id,nodesRef.current,connectionsRef.current))) throw Error("模型正在更新绑定，请稍后转换");
+            let assetId: string;
+            if (/fbx/i.test(current.metadata?.mimeType || "") || (!current.metadata?.mimeType && /\.fbx$/i.test(current.title))) {
+                const {readMotion,bakeGlb,disposeMotion}=await import("@/lib/canvas/rig-motion");
+                const {root,bones,rig}=await readMotion(current.metadata || {});
+                try {
+                    const glb=await bakeGlb(root,bones,rig.clips.filter(c=>c.tracks.length>0));
+                    const id=await publishLibraryBlob(glb,current.title.replace(/\.fbx$/i,"")+".glb");
+                    if(!id)throw Error("无法保存体素转换用的 GLB");
+                    assetId=id;
+                } finally {disposeMotion(root);}
+            } else assetId = await resolveStudioModelResource(current, new AbortController().signal);
             const companionIds = voxelAttachments.length ? (await importFangjingFiles(voxelAttachments)).result.assetIds : [];
-            const board = await ensureFangjingSource(projectId, voxelTarget);
+            const board = await ensureFangjingSource(projectId, current);
             if (board && hasPendingModelOutput(board.nodes, voxelTarget.id, "voxel")) throw new Error("此模型已有正在进行的本地体素转换");
             await fjAction("voxel.submit", { boardId: projectId, nodeId: voxelTarget.id, requestId: crypto.randomUUID(), assetIds: [assetId, ...companionIds], resolution: voxelResolution, mode: voxelMode, name: voxelTarget.title });
             setVoxelTarget(null);
@@ -380,7 +394,6 @@ function InfiniteCanvasPage() {
     const focusAnimRef = useRef<number | null>(null);
     const generateNodeRef = useRef<((nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => Promise<void>) | null>(null);
     const connectingParamsRef = useRef(connectingParams);
-    const connectionTargetNodeIdRef = useRef(connectionTargetNodeId);
     const selectionBoxRef = useRef(selectionBox);
     const pendingConnectionCreateRef = useRef(pendingConnectionCreate);
     const generationRequestsRef = useRef(new Map<string, CanvasGenerationRequest>());
@@ -877,9 +890,11 @@ function InfiniteCanvasPage() {
                     if (taskId) history.task(taskId);
                     setNodes((nodes) => nodes.map((node) => node.id === targetId ? {
                         ...node, metadata: { ...node.metadata, content: asset.url ?? `/api/resources/${asset.id}`, status: NODE_STATUS_SUCCESS,
+                            rigSource:undefined,rigInputs:undefined,storageKey:undefined,fangjingModelId:undefined,
                             mimeType: mime, bytes: asset.size, resourceId: asset.id, model3dStudioJobId: undefined, model3dStudioStage: undefined, model3dTaskId: undefined,
                             model3dSourceTaskId: taskId, model3dTaskKind: studioAnimation, model3dRigType: rigType },
                     } : node));
+                    setCompletedRigAsset({id:targetId,key:asset.id});
                     history.done({ mimeType: mime });
                     return;
                 }
@@ -968,6 +983,7 @@ function InfiniteCanvasPage() {
                                   metadata: {
                                       ...node.metadata,
                                       ...model3dMetadata(stored, preview),
+                                      ...((op==="rig" || op==="retarget") && {rigSource:undefined,rigInputs:undefined,resourceId:undefined,fangjingModelId:undefined}),
                                       model: generationConfig.model,
                                       // Recorded so the next operation in a chain can reuse this task server-side.
                                       model3dSourceTaskId: result.taskId,
@@ -981,6 +997,7 @@ function InfiniteCanvasPage() {
                             : node,
                     ),
                 );
+                if(op==="rig" || op==="retarget") setCompletedRigAsset({id:targetId,key:stored.storageKey});
                 history.done({ storageKey: stored.storageKey, previewKey: preview?.storageKey, mimeType: stored.mimeType });
             } catch (error) {
                 history.fail(error);
@@ -1065,9 +1082,11 @@ function InfiniteCanvasPage() {
             return;
         }
 
+        let active = true;
         const restore = async () => {
             const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes));
             const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
+            if (!active) return;
             setNodes(restoredNodes);
             setConnections(project.connections);
             setChatSessions(restoredSessions);
@@ -1092,6 +1111,7 @@ function InfiniteCanvasPage() {
             setProjectLoaded(true);
         };
         void restore();
+        return () => { active = false; };
     }, [hydrated, navigate, openProject, projectId]);
 
     useEffect(() => {
@@ -1202,32 +1222,24 @@ function InfiniteCanvasPage() {
         selectedNodeIdsRef.current = selectedNodeIds;
         viewportRef.current = viewport;
         connectingParamsRef.current = connectingParams;
-        connectionTargetNodeIdRef.current = connectionTargetNodeId;
         pendingConnectionCreateRef.current = pendingConnectionCreate;
-    }, [nodes, connections, selectedNodeIds, viewport, connectingParams, connectionTargetNodeId, pendingConnectionCreate]);
+    }, [nodes, connections, selectedNodeIds, viewport, connectingParams, pendingConnectionCreate]);
 
     useLayoutEffect(() => {
         selectionBoxRef.current = selectionBox;
     }, [selectionBox]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const el = containerRef.current;
-        if (!el) return;
-
-        const updateSize = () => {
-            const rect = el.getBoundingClientRect();
-            setSize({ width: rect.width, height: rect.height });
-            if (!didInitialCenterRef.current) {
-                didInitialCenterRef.current = true;
-                setViewport({ x: rect.width / 2, y: rect.height / 2, k: 1 });
-            }
+        if (!projectLoaded || !el) return;
+        const measure = ({ width, height }: DOMRectReadOnly) => {
+            setSize(previous => previous.width === width && previous.height === height ? previous : { width, height });
         };
-
-        updateSize();
-        const resizeObserver = new ResizeObserver(updateSize);
-        resizeObserver.observe(el);
-        return () => resizeObserver.disconnect();
-    }, []);
+        measure(el.getBoundingClientRect());
+        const observer = new ResizeObserver(([entry]) => { if (entry) measure(entry.contentRect); });
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [projectLoaded]);
 
     const screenToCanvas = useCallback((clientX: number, clientY: number) => {
         const rect = containerRef.current?.getBoundingClientRect();
@@ -1249,10 +1261,7 @@ function InfiniteCanvasPage() {
     const setConnecting = useCallback((next: ConnectionHandle | null) => {
         connectingParamsRef.current = next;
         setConnectingParams(next);
-        if (!next) {
-            connectionTargetNodeIdRef.current = null;
-            setConnectionTargetNodeId(null);
-        }
+        setConnectionDropTarget(null);
     }, []);
 
     const keepNodeToolbar = useCallback(
@@ -1336,42 +1345,66 @@ function InfiniteCanvasPage() {
     );
 
     const connectNodes = useCallback(
-        (current: ConnectionHandle, targetNodeId: string) => {
-            if (current.nodeId === targetNodeId) return;
-
-            const connection = normalizeConnection(current.nodeId, targetNodeId, nodesRef.current, current.handleType, current.view);
-            if (!connection) {
-                message.warning(t("canvas.projectPage.configConnection"));
+        (connection: Omit<CanvasConnection, "id">) => {
+            const { fromNodeId, toNodeId, kind, toHandle } = connection;
+            if (isMotionConnectionKind(kind)) {
+                const previous = connectionsRef.current.find(e => e.fromNodeId === fromNodeId && e.toNodeId === toNodeId && e.kind === kind);
+                const source = nodesRef.current.find(n => n.id === fromNodeId);
+                const target = nodesRef.current.find(n => n.id === toNodeId);
+                if (!source?.metadata?.content || !(target?.metadata?.content || target?.metadata?.fangjingModelId)) {
+                    if (!previous) setConnections(prev => [...prev, { ...connection, id: motionEdgeId(fromNodeId, toNodeId, kind), plannedBinding: true }]);
+                } else if (!previous || previous.plannedBinding) {
+                    setPendingRigBinding({ projectId, edge: { fromNodeId, toNodeId, kind } });
+                }
                 return;
             }
-            const { fromNodeId, toNodeId, kind, toHandle } = connection;
             const exists = connectionsRef.current.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId);
             if (!exists) {
-                setConnections((prev) => [...prev, { id: `conn-${Date.now()}`, fromNodeId, toNodeId, ...(kind ? { kind } : {}), ...(toHandle ? { toHandle } : {}) }]);
+                setConnections((prev) => [...prev, { id: nanoid(), ...connection }]);
             } else if (toHandle) {
                 setConnections((prev) => prev.map((conn) => (conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId ? { ...conn, toHandle } : conn)));
             }
             applyViewFromConnection(fromNodeId, toNodeId, toHandle);
             setContextMenu(null);
         },
-        [applyViewFromConnection, message, t],
+        [applyViewFromConnection, projectId],
     );
 
+    const applyRigBinding = useCallback((patch: CanvasNodeMetadata) => {
+        setPendingRigBinding(null);
+        if (pendingRigBinding?.projectId !== projectId) return;
+        const { edge } = pendingRigBinding;
+        if (!isMotionConnectionKind(edge.kind)) return;
+        if (!nodesRef.current.some((node) => node.id === edge.fromNodeId) || !nodesRef.current.some((node) => node.id === edge.toNodeId)) return;
+        const previous = connectionsRef.current.find(item => item.fromNodeId === edge.fromNodeId && item.toNodeId === edge.toNodeId && item.kind === edge.kind);
+        const nextEdge = { id: previous?.id ?? motionEdgeId(edge.fromNodeId, edge.toNodeId, edge.kind), ...edge };
+        setNodes((prev) => prev.map((node) => node.id === edge.toNodeId ? { ...node, metadata: { ...node.metadata, ...patch } } : node));
+        setConnections((prev) => {
+            const kept = prev.filter(item => item.toNodeId !== edge.toNodeId || item.kind !== edge.kind ||
+                (item.fromNodeId !== edge.fromNodeId && (item.plannedBinding || edge.kind !== "skeleton")));
+            return [...kept, nextEdge];
+        });
+    }, [pendingRigBinding, projectId]);
+
     const createConnectedNode = useCallback(
-        (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio | CanvasNodeType.Model3d | CanvasNodeType.DirectorDesk, pending: PendingConnectionCreate) => {
+        (type: CanvasNodeType, pending: PendingConnectionCreate) => {
             const metadata = type === CanvasNodeType.Config ? { model: effectiveConfig.imageModel || effectiveConfig.model, size: effectiveConfig.size, count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count) } : undefined;
             const newNode = createCanvasNode(type, pending.position, metadata);
-            const connection = normalizeConnection(pending.connection.nodeId, newNode.id, [...nodesRef.current, newNode], pending.connection.handleType, pending.connection.view);
+            const source = nodesRef.current.find((node) => node.id === pending.connection.nodeId);
+            const connection = normalizeConnection(source, newNode, pending.connection.handleType, pending.connection.port);
             if (!connection) {
                 message.warning(t("canvas.projectPage.configConnection"));
                 return;
             }
             setNodes((prev) => [...prev, newNode]);
-            setConnections((prev) => [...prev, { id: nanoid(), ...connection }]);
+            const edge: CanvasConnection = isMotionConnectionKind(connection.kind)
+                ? { ...connection, id: motionEdgeId(connection.fromNodeId, connection.toNodeId, connection.kind), plannedBinding: true }
+                : { ...connection, id: nanoid() };
+            setConnections((prev) => [...prev, edge]);
             applyViewFromConnection(connection.fromNodeId, connection.toNodeId, connection.toHandle);
             setSelectedNodeIds(new Set([newNode.id]));
             setSelectedConnectionId(null);
-            if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.DirectorDesk) setDialogNodeId(newNode.id);
+            if (!isMotionConnectionKind(type) && type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.DirectorDesk) setDialogNodeId(newNode.id);
             setPendingConnectionCreate(null);
             setConnecting(null);
         },
@@ -1384,42 +1417,10 @@ function InfiniteCanvasPage() {
     }, [setConnecting]);
 
     const getConnectionDropTarget = useCallback(
-        (clientX: number, clientY: number, current: ConnectionHandle): ConnectionDropTarget => {
-            const world = screenToCanvas(clientX, clientY);
-            const scale = Math.max(viewportRef.current.k, 0.05);
-            const padding = CONNECTION_NODE_HIT_PADDING / scale;
-            const handleRadius = CONNECTION_HANDLE_HIT_RADIUS / scale;
-            let isNearNode = false;
-            let bestNodeId: string | null = null;
-            let bestPriority = Number.POSITIVE_INFINITY;
-
-            let bestView: MultiviewView | undefined;
-            const sourceNode = nodesRef.current.find((node) => node.id === current.nodeId);
-            [...nodesRef.current]
-                .reverse()
-                .forEach((node) => {
-                    const snapView = node.type === CanvasNodeType.Model3d && current.handleType === "source" && sourceNode?.type !== CanvasNodeType.Group ? current.view || nearestViewHandle(node, world.y) : current.view;
-                    const anchor = getConnectionTargetAnchor(node, { ...current, view: snapView }, world.y);
-                    const dx = world.x - anchor.x;
-                    const dy = world.y - anchor.y;
-                    const hitsHandle = dx * dx + dy * dy <= handleRadius * handleRadius;
-                    const hitsInside = world.x >= node.position.x && world.x <= node.position.x + node.width && world.y >= node.position.y && world.y <= node.position.y + node.height;
-                    const hitsExpanded = world.x >= node.position.x - padding && world.x <= node.position.x + node.width + padding && world.y >= node.position.y - padding && world.y <= node.position.y + node.height + padding;
-
-                    if (!hitsHandle && !hitsInside && !hitsExpanded) return;
-                    isNearNode = true;
-                    if (node.id === current.nodeId || !normalizeConnection(current.nodeId, node.id, nodesRef.current, current.handleType, snapView)) return;
-
-                    const priority = hitsInside ? 0 : hitsHandle ? 1 : 2;
-                    if (priority < bestPriority) {
-                        bestNodeId = node.id;
-                        bestPriority = priority;
-                        bestView = snapView;
-                    }
-                });
-
-            return { nodeId: bestNodeId, isNearNode, view: bestView };
-        },
+        (clientX: number, clientY: number, current: ConnectionHandle) => findConnectionDropTarget(
+            screenToCanvas(clientX, clientY), viewportRef.current.k, current, nodesRef.current,
+            (node) => getNodeDefinition(node.type)?.hasSourceHandle ?? true,
+        ),
         [screenToCanvas],
     );
 
@@ -1432,14 +1433,32 @@ function InfiniteCanvasPage() {
     const visibleNodes = useMemo(() => nodes.filter(({ position, width, height }) =>
         position.x + width > visibleWorld.left && position.x < visibleWorld.right && position.y + height > visibleWorld.top && position.y < visibleWorld.bottom,
     ), [nodes, visibleWorld]);
+    // Keep SVG coordinates in world space while rasterizing only the mounted region.
+    const overlayWidth = visibleWorld.right - visibleWorld.left;
+    const overlayHeight = visibleWorld.bottom - visibleWorld.top;
+    const overlayViewBox = [visibleWorld.left, visibleWorld.top, overlayWidth, overlayHeight].join(" ");
+    const overlayStyle = { left: visibleWorld.left, top: visibleWorld.top, width: overlayWidth, height: overlayHeight };
 
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+    const snappedConnection = connectionDropTarget?.connection;
+    const snappedFrom = snappedConnection ? nodeById.get(snappedConnection.fromNodeId) : undefined;
+    const snappedTo = snappedConnection ? nodeById.get(snappedConnection.toNodeId) : undefined;
+    const connectionSnap = snappedConnection && snappedFrom && snappedTo ? { connection: snappedConnection, from: snappedFrom, to: snappedTo } : undefined;
+    const createHandle = pendingConnectionCreate?.connection;
+    const createSource = createHandle ? nodeById.get(createHandle.nodeId) : undefined;
+    const motionTargets = createHandle && (isMotionConnectionKind(createHandle.port) || isMotionConnectionKind(createSource?.type))
+        ? nodes.filter((node) => {
+            const connection = normalizeConnection(createSource, node, createHandle.handleType, createHandle.port);
+            return connection &&
+                !connections.some((edge) => edge.kind === connection.kind && edge.fromNodeId === connection.fromNodeId && edge.toNodeId === connection.toNodeId);
+        })
+        : undefined;
     const visibleConnections = useMemo(() => connections.flatMap((connection) => {
         const from = nodeById.get(connection.fromNodeId);
         const to = nodeById.get(connection.toNodeId);
         if (!from || !to) return [];
         const start = getConnectionEndpoint(from, "source");
-        const end = getConnectionEndpoint(to, "target", connection.toHandle);
+        const end = getConnectionEndpoint(to, "target", getConnectionPort(connection));
         const bend = Math.max(Math.abs(end.x - start.x) * 0.5, 50);
         // A cubic stays inside the bounds of its endpoints and control points, including a wire whose nodes are both offscreen.
         if (Math.max(start.x + bend, end.x) < visibleWorld.left || Math.min(start.x, end.x - bend) > visibleWorld.right || Math.max(start.y, end.y) < visibleWorld.top || Math.min(start.y, end.y) > visibleWorld.bottom) return [];
@@ -1521,23 +1540,30 @@ function InfiniteCanvasPage() {
      */
     const parameterSourceByNodeId = useMemo(() => {
         const map = new Map<string, CanvasNodeData>();
-        describedNodes.forEach((node) => {
-            if (node.type === CanvasNodeType.Config) return;
-            const source = getParameterSourceNode(node.id, describedNodes, connections);
-            if (source) map.set(node.id, source);
-        });
+        for (const edge of connections) {
+            if (edge.kind !== "parameter" || map.has(edge.toNodeId)) continue;
+            const source = describedNodeById.get(edge.fromNodeId);
+            const target = describedNodeById.get(edge.toNodeId);
+            if (source?.type === CanvasNodeType.Config && target && target.type !== CanvasNodeType.Config) map.set(target.id, source);
+        }
         return map;
-    }, [connections, describedNodes]);
+    }, [connections, describedNodeById]);
     const parameterTargetCountById = useMemo(() => {
         const map = new Map<string, number>();
         parameterSourceByNodeId.forEach((source) => map.set(source.id, (map.get(source.id) || 0) + 1));
         return map;
     }, [parameterSourceByNodeId]);
-    const mentionReferencesByNodeId = useMemo(() => {
+    const getMentionReferences = useMemo(() => {
         const map = new Map<string, ReturnType<typeof buildNodeMentionReferences>>();
-        describedNodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, describedNodes, connections)));
-        return map;
-    }, [connections, describedNodes]);
+        return (id: string) => {
+            const cached = map.get(id);
+            if (cached) return cached;
+            const node = describedNodeById.get(id);
+            const refs = node ? buildNodeMentionReferences(node, describedNodes, connections) : EMPTY_REFERENCES;
+            map.set(id, refs);
+            return refs;
+        };
+    }, [connections, describedNodeById, describedNodes]);
     const connectedNodesByNodeId = useMemo(() => {
         const map = new Map<string, CanvasNodeData[]>();
         connections.forEach((connection) => {
@@ -2179,8 +2205,7 @@ function InfiniteCanvasPage() {
 
             if (connectingParamsRef.current && !pendingConnectionCreateRef.current) {
                 const dropTarget = getConnectionDropTarget(event.clientX, event.clientY, connectingParamsRef.current);
-                connectionTargetNodeIdRef.current = dropTarget.nodeId;
-                setConnectionTargetNodeId(dropTarget.nodeId);
+                setConnectionDropTarget(dropTarget);
                 setMouseWorld(screenToCanvas(event.clientX, event.clientY));
             }
         },
@@ -2232,12 +2257,13 @@ function InfiniteCanvasPage() {
             const currentConnection = connectingParamsRef.current;
             if (currentConnection) {
                 const dropTarget = getConnectionDropTarget(event.clientX, event.clientY, currentConnection);
-                if (dropTarget.nodeId) {
-                    connectNodes({ ...currentConnection, view: dropTarget.view || currentConnection.view }, dropTarget.nodeId);
+                if (dropTarget.connection) {
+                    connectNodes(dropTarget.connection);
                     setConnecting(null);
                 } else if (dropTarget.isNearNode) {
                     setConnecting(null);
                 } else {
+                    setConnectionDropTarget(null);
                     setMouseWorld(screenToCanvas(event.clientX, event.clientY));
                     setPendingConnectionCreate({ connection: currentConnection, position: screenToCanvas(event.clientX, event.clientY) });
                 }
@@ -2326,9 +2352,47 @@ function InfiniteCanvasPage() {
         setSelectedConnectionId(null);
     }, []);
 
+    useMotionBindings(projectId,studioHost,describedNodes,connections,setNodes,text=>message.error(text));
+
+    const insertMotionModel = useCallback(async (model:CanvasNodeData, existing=false, onlyType?:"skeleton" | "animation", card?:CanvasNodeData) => {
+        const base = model.metadata?.rigSource || model.metadata || {};
+        const result = await extractRigNodes(model, studioHost,onlyType);
+        if (card) {
+            const [first, ...extra] = result.nodes;
+            if (!first) return [];
+            setNodes(prev => {
+                const current = prev.find(n => n.id === card.id);
+                if (!current || current.metadata?.content) return prev;
+                const filled = { ...current, title: current.title === NODE_DEFAULT_SIZE[first.type as CanvasNodeType].title ? first.title : current.title,
+                    metadata: { ...current.metadata, ...first.metadata } };
+                return [...prev.map(n => n.id === card.id ? filled : n), ...extra.map((n, i) => ({ ...n,
+                    position: { x: current.position.x, y: current.position.y + current.height + 32 + i * (n.height + 32) } }))];
+            });
+            return [card.id, ...extra.map(n => n.id)];
+        }
+        const oldInputs = motionInputs(model.id,nodesRef.current,connectionsRef.current);
+        const parts=result.nodes.filter(n=>!oldInputs.some(o=>o.type===n.type && (n.type==="skeleton" || o.metadata?.content===n.metadata?.content && o.metadata?.rigInfo?.clipIndex===n.metadata?.rigInfo?.clipIndex)));
+        const edges=result.edges.filter(e=>parts.some(n=>n.id===e.fromNodeId));
+        const metadata={...model.metadata,...((edges.length || oldInputs.length && !model.metadata?.rigInputs) ? {rigInputs:[], rigSource:{content:base.content,storageKey:base.storageKey,resourceId:base.resourceId,mimeType:base.mimeType}} : {})};
+        setNodes(prev=>[...prev.flatMap(n=>existing && n.id===model.id ? (result.includeModel?[{...n,...model,metadata}]:[]) : [n]),
+            ...(!existing && result.includeModel?[{...model,metadata}]:[]),...parts]);
+        if (edges.length) setConnections(prev=>[...prev,...edges]);
+        const selected=result.includeModel?[model.id]:parts.map(n=>n.id);
+        if(selected.length) setSelectedNodeIds(new Set(selected));
+        return selected;
+    },[studioHost]);
+
+    useEffect(()=>{
+        if(!completedRigAsset)return;
+        const target=nodes.find(n=>n.id===completedRigAsset.id && [n.metadata?.resourceId,n.metadata?.storageKey].includes(completedRigAsset.key));
+        if(!target)return;
+        setCompletedRigAsset(null);
+        void insertMotionModel(target,true).catch(e=>message.error(e.message));
+    },[completedRigAsset,insertMotionModel,nodes,message]);
+
     /** OBJ is converted to GLB with its MTL and textures first; GLB and FBX are stored as-is. */
     const createModel3dFileNodes = useCallback(
-        async (files: File[], resources: File[], position: Position) => {
+        async (files: File[], resources: File[], position: Position, onlyType?:"skeleton" | "animation", card?:CanvasNodeData) => {
             const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Model3d];
             const STAGGER = 40;
             const ids: string[] = [];
@@ -2336,23 +2400,18 @@ function InfiniteCanvasPage() {
                 try {
                     const { blob, missing } = await prepareModel3dFile(file, resources);
                     if (missing.length) message.warning(t("canvas.model3dImport.missingTextures", { name: file.name, files: missing.join(", ") }));
-                    const stored = await uploadMediaFile(blob, "model3d");
+                    const resourceId = studioHost ? (await importFangjingFiles([new File([blob], file.name.replace(/\.obj$/i,".glb"),{type:blob.type})])).result.assetIds[0] : undefined;
+                    const stored = resourceId ? {url:"/api/resources/"+resourceId,bytes:blob.size,mimeType:blob.type,storageKey:undefined} : await uploadMediaFile(blob, "model3d");
                     const id = `model3d-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                     const offset = index * STAGGER;
-                    setNodes((prev) => [
-                        ...prev,
-                        {
-                            id,
-                            type: CanvasNodeType.Model3d,
-                            title: file.name,
+                    ids.push(...await insertMotionModel({
+                            id, type: CanvasNodeType.Model3d, title: file.name,
                             position: { x: position.x - spec.width / 2 + offset, y: position.y - spec.height / 2 + offset },
                             width: spec.width,
                             height: spec.height,
                             // No model3dSourceTaskId: an imported file has no Tripo task, so follow-ups upload it.
-                            metadata: model3dMetadata(stored),
-                        },
-                    ]);
-                    ids.push(id);
+                            metadata: {content:stored.url,storageKey:stored.storageKey,resourceId,bytes:stored.bytes,mimeType:stored.mimeType,status:"success"},
+                    }, false,onlyType,card));
                 } catch (error) {
                     message.error(t("canvas.model3dImport.failed", { name: file.name, error: error instanceof Error ? error.message : String(error) }));
                 }
@@ -2362,7 +2421,7 @@ function InfiniteCanvasPage() {
                 setSelectedConnectionId(null);
             }
         },
-        [message, t],
+        [message, t, studioHost, insertMotionModel],
     );
 
     const createTextNodeFromClipboard = useCallback(
@@ -2504,15 +2563,14 @@ function InfiniteCanvasPage() {
     }, [copySelectedNodes, deleteConnection, deleteNodes, groupSelection, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas, ungroupSelection]);
 
     const handleConnectStart = useCallback(
-        (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target", view?: MultiviewView) => {
+        (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target", port?: CanvasTargetPort) => {
             event.stopPropagation();
+            if (event.button !== 0 || pendingRigBinding?.projectId === projectId) return;
             setMouseWorld(screenToCanvas(event.clientX, event.clientY));
-            setConnecting({ nodeId, handleType, ...(view ? { view } : {}) });
-            connectionTargetNodeIdRef.current = null;
-            setConnectionTargetNodeId(null);
+            setConnecting({ nodeId, handleType, port });
             setSelectedConnectionId(null);
         },
-        [screenToCanvas, setConnecting],
+        [pendingRigBinding, projectId, screenToCanvas, setConnecting],
     );
 
     const handleNodeResize = useCallback((nodeId: string, width: number, height: number, position?: Position) => {
@@ -3462,12 +3520,24 @@ function InfiniteCanvasPage() {
                 uploadTargetRef.current = null;
                 event.target.value = "";
                 try {
+                    if (!target) {
+                        const motion=picked.filter(f=>/\.(glb|fbx)$/i.test(f.name));
+                        if (motion.length) await createModel3dFileNodes(motion,[],getCanvasCenter());
+                        const other=picked.filter(f=>!motion.includes(f));
+                        if(other.length) await importFangjingFiles(other);
+                        return;
+                    }
                     const { result } = await importFangjingFiles(picked);
                     const existing = nodesRef.current.find(({ id }) => id === target);
                     const index = existing ? picked.findIndex((file) => file.type.startsWith(`${existing.type}/`) || (existing.type === CanvasNodeType.Audio && isAudioFile(file)) || (existing.type === CanvasNodeType.Model3d && /\.(glb|gltf|fbx)$/i.test(file.name))) : -1;
                     if (index >= 0) {
                         const resourceId = result.assetIds[index];
                         const asset = picked[index];
+                        if (existing?.type===CanvasNodeType.Model3d) {
+                            if(connectionsRef.current.some(e=>e.toNodeId===existing.id && (e.kind==="animation" || e.kind==="skeleton"))) throw Error("请先断开骨骼和动画，再更换模型文件");
+                            await insertMotionModel({...existing,title:asset.name,metadata:{content:"/api/resources/"+resourceId,resourceId,mimeType:/\.fbx$/i.test(asset.name)?"model/fbx":"model/gltf-binary",status:"success"}},true);
+                            return;
+                        }
                         setNodes((previous) => previous.map((node) => node.id === target ? { ...node, metadata: { ...node.metadata, content: `/api/resources/${resourceId}`, resourceId, mimeType: asset.type, storageKey: undefined, fangjingModelId: undefined, images: undefined, primaryImageId: undefined, status: NODE_STATUS_SUCCESS } } : node));
                     }
                     message.success("已导入工程素材库");
@@ -3478,13 +3548,31 @@ function InfiniteCanvasPage() {
             const files = others.filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/") || isAudioFile(f));
 
             const target = uploadTargetRef.current;
+            const targetNode = target?.nodeId ? nodesRef.current.find((node) => node.id === target.nodeId) : undefined;
             const basePosition =
                 target?.position ||
                 screenToCanvas(
                     (containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2,
                     (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2,
                 );
-            // Models always become new nodes; replacing an image or video node with a model is not supported.
+            if (targetNode?.type === CanvasNodeType.Model3d) {
+                uploadTargetRef.current = null;
+                event.target.value = "";
+                const [file, ...otherModels] = models;
+                if (!file) return;
+                try {
+                    const { blob, missing } = await prepareModel3dFile(file, resources);
+                    if (missing.length) message.warning(t("canvas.model3dImport.missingTextures", { name: file.name, files: missing.join(", ") }));
+                    const stored = await uploadMediaFile(blob, "model3d");
+                    setNodes((prev) => prev.map((node) => node.id === targetNode.id && node.type === CanvasNodeType.Model3d && !node.metadata?.content
+                        ? { ...node, title: file.name, metadata: { ...node.metadata, ...model3dMetadata(stored), errorDetails: undefined } }
+                        : node));
+                    if (otherModels.length) void createModel3dFileNodes(otherModels, resources, basePosition);
+                } catch (error) {
+                    message.error(t("canvas.model3dImport.failed", { name: file.name, error: error instanceof Error ? error.message : String(error) }));
+                }
+                return;
+            }
             if (models.length) void createModel3dFileNodes(models, resources, basePosition);
             if (!files.length) {
                 uploadTargetRef.current = null;
@@ -3609,7 +3697,11 @@ function InfiniteCanvasPage() {
         async (event: ReactDragEvent<HTMLDivElement>) => {
             event.preventDefault();
             if (studioHost && event.dataTransfer.files.length) {
-                await importFangjingFiles(Array.from(event.dataTransfer.files)).then(() => message.success("已导入工程素材库")).catch((error: Error) => message.error(error.message));
+                const files=Array.from(event.dataTransfer.files);
+                const motion=files.filter(f=>/\.(glb|fbx)$/i.test(f.name));
+                const other=files.filter(f=>!motion.includes(f));
+                if(motion.length) await createModel3dFileNodes(motion,[],screenToCanvas(event.clientX,event.clientY));
+                if(other.length) await importFangjingFiles(other).then(()=>message.success("已导入工程素材库")).catch((e:Error)=>message.error(e.message));
                 return;
             }
             const basePos = screenToCanvas(event.clientX, event.clientY);
@@ -4522,11 +4614,43 @@ function InfiniteCanvasPage() {
         [screenToCanvas, size.height, size.width],
     );
 
+    const plannedBindingsBySource = useMemo(() => {
+        const bySource = new Map<string, CanvasConnection[]>();
+        for (const edge of connections) {
+            if (!edge.plannedBinding) continue;
+            const edges = bySource.get(edge.fromNodeId);
+            if (edges) edges.push(edge);
+            else bySource.set(edge.fromNodeId, [edge]);
+        }
+        return bySource;
+    }, [connections]);
+    const renderMotionActions = useCallback((card: CanvasNodeData) => {
+        const actionClass = "shrink-0 rounded border px-2 py-1 text-left text-xs";
+        if (!card.metadata?.content) {
+            return <button type="button" className={actionClass} onMouseDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()} onClick={() => {
+                motionPickerTarget.current = card;
+                motionPickerRef.current?.click();
+            }}>{card.type === CanvasNodeType.Skeleton ? "导入骨骼" : "导入动画"} · GLB / FBX</button>;
+        }
+        const pending = plannedBindingsBySource.get(card.id);
+        if (!pending) return null;
+        return <div className="flex shrink-0 flex-col gap-1 max-h-16 overflow-y-auto" data-canvas-no-zoom>
+            {pending.map(edge => {
+                const target = describedNodeById.get(edge.toNodeId);
+                const ready = Boolean(target?.metadata?.content || target?.metadata?.fangjingModelId);
+                return <button type="button" key={edge.id} className={actionClass} disabled={!ready} onMouseDown={e => e.stopPropagation()}
+                    onDoubleClick={e => e.stopPropagation()} onClick={() => connectNodes(edge)}>
+                    {ready ? "确认绑定" : "等待模型"} · {target?.title}
+                </button>;
+            })}
+        </div>;
+    }, [plannedBindingsBySource, describedNodeById, connectNodes]);
+
     const handleAssetInsert = useCallback(
         (payload: InsertAssetPayload) => {
             if (payload.kind === "library") {
                 const { item } = payload;
-                const type = { text: CanvasNodeType.Text, image: CanvasNodeType.Image, video: CanvasNodeType.Video, audio: CanvasNodeType.Audio, model3d: CanvasNodeType.Model3d, voxel: CanvasNodeType.Model3d, director: CanvasNodeType.DirectorDesk, file: undefined }[item.kind];
+                const type = { skeleton:CanvasNodeType.Skeleton,animation:CanvasNodeType.Animation,text: CanvasNodeType.Text, image: CanvasNodeType.Image, video: CanvasNodeType.Video, audio: CanvasNodeType.Audio, model3d: CanvasNodeType.Model3d, voxel: CanvasNodeType.Model3d, director: CanvasNodeType.DirectorDesk, file: undefined }[item.kind];
                 if (!type) return;
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
                 const { width, height } = NODE_DEFAULT_SIZE[type];
@@ -4545,12 +4669,17 @@ function InfiniteCanvasPage() {
                             content, status: NODE_STATUS_SUCCESS, resourceId: item.resourceId, mimeType: item.mime, bytes: item.size,
                             naturalWidth: item.metadata?.width, naturalHeight: item.metadata?.height,
                             fangjingModelId: item.kind === "voxel" ? item.modelId : undefined,
+                            rigInfo:item.metadata?.rigInfo,
                             fangjingDirectorId: item.kind === "director" ? item.metadata?.fangjingDirectorId : undefined,
                             ...(item.kind === "model3d" && item.metadata?.taskId ? {
                                 model3dSourceTaskId: item.metadata.taskId, model3dTaskKind: item.metadata.model3dTaskKind, model3dRigType: item.metadata.rigType,
                             } : {}),
                         },
                     };
+                    if(item.kind==="model3d" && item.url && /fbx|gltf|\.glb/i.test([item.mime,item.name].join(" "))) {
+                        if(/\.fbx$/i.test(item.name)) node.metadata!.mimeType="model/fbx";
+                        await insertMotionModel(node);return;
+                    }
                     setNodes((previous) => [...previous, node]);
                     setSelectedNodeIds(new Set([id]));
                 })().catch((error: Error) => message.error(error.message));
@@ -4579,7 +4708,7 @@ function InfiniteCanvasPage() {
             }
             setAssetPickerOpen(false);
         },
-        [insertAssistantImage, insertAssistantText, message, screenToCanvas, size.height, size.width],
+        [insertMotionModel,insertAssistantImage, insertAssistantText, message, screenToCanvas, size.height, size.width],
     );
 
     // Memoize every callback and render function passed to CanvasNode.
@@ -4711,7 +4840,7 @@ function InfiniteCanvasPage() {
                     node={panelNode}
                     nodes={nodes}
                     isRunning={runningNodeId === panelNode.id}
-                    mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
+                    mentionReferences={getMentionReferences(panelNode.id)}
                     connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
@@ -4734,7 +4863,7 @@ function InfiniteCanvasPage() {
             handleConfigNodeChange,
             handleGenerateNode,
             handleNodePromptChange,
-            mentionReferencesByNodeId,
+            getMentionReferences,
             nodeGenerationConfig,
             nodes,
             parameterSourceByNodeId,
@@ -4794,6 +4923,7 @@ function InfiniteCanvasPage() {
                     onToggleAgent={toggleAgentPanel}
                     onTripoSettings={studioHost ? () => setTripoSettingsOpen(true) : undefined}
                     onEditModel={studioHost && selectedModel ? openModelInDirector : undefined}
+                    onPreviewVoxel={selectedModel?.metadata?.fangjingModelId ? () => setPreviewModel3dNodeId(selectedModel.id) : undefined}
                     syncProblem={fangjing.problem}
                 />
 
@@ -4830,7 +4960,7 @@ function InfiniteCanvasPage() {
                     onDrop={handleDrop}
                 >
                     {snapGuides.length ? (
-                        <svg className="pointer-events-none absolute left-0 top-0 z-[90] h-[10000px] w-[10000px] overflow-visible">
+                        <svg className="pointer-events-none absolute z-[90] overflow-hidden" style={overlayStyle} viewBox={overlayViewBox}>
                             {snapGuides.map((guide) =>
                                 guide.axis === "x" ? (
                                     <line key={`x-${guide.at}`} x1={guide.at} x2={guide.at} y1={guide.from} y2={guide.to} stroke="#ff3b8d" strokeWidth={1 / viewport.k} strokeDasharray={`${4 / viewport.k} ${3 / viewport.k}`} />
@@ -4840,7 +4970,7 @@ function InfiniteCanvasPage() {
                             )}
                         </svg>
                     ) : null}
-                    <svg className="absolute left-0 top-0 h-[10000px] w-[10000px] overflow-visible" style={{ pointerEvents: "none", transform: "translateZ(0)", zIndex: 0 }}>
+                    <svg className="pointer-events-none absolute z-0 overflow-hidden" style={overlayStyle} viewBox={overlayViewBox}>
                         {visibleConnections
                             .map(({ connection, from, to }) => {
                                 const multiview = multiviewLabelsByConnectionId.get(connection.id);
@@ -4859,7 +4989,7 @@ function InfiniteCanvasPage() {
                                     />
                                 );
                             })}
-                        {connectingParams ? <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} target={connectionTargetNodeId ? nodeById.get(connectionTargetNodeId) : undefined} /> : null}
+                        {connectingParams ? <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} snap={connectionSnap} /> : null}
                     </svg>
 
                     {visibleNodes.map((node) => (
@@ -4870,7 +5000,12 @@ function InfiniteCanvasPage() {
                             isSelected={selectedNodeIds.has(node.id)}
                             isRelated={relatedHighlight.nodeIds.has(node.id)}
                             isFocusRelated={activeNodeId === node.id}
-                            isConnectionTarget={connectionTargetNodeId === node.id}
+                            isConnectionTarget={connectionDropTarget?.nodeId === node.id}
+                            connectionPreview={connectionDropTarget?.nodeId === node.id && snappedConnection
+                                ? snappedConnection.toNodeId === node.id
+                                    ? { side: "target", port: getConnectionPort(snappedConnection) }
+                                    : { side: "source" }
+                                : undefined}
                             isConnecting={Boolean(connectingParams)}
                             referenceSelectionState={!referencePickerNodeId ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
                             showPanel={!isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
@@ -4878,11 +5013,11 @@ function InfiniteCanvasPage() {
                             isGroupDropTarget={dropTargetGroupId === node.id}
                             batchExpanded={expandedBatchNodeIds.has(node.id)}
                             showImageInfo={showImageInfo}
-                            mentionReferences={mentionReferencesByNodeId.get(node.id) || EMPTY_REFERENCES}
+                            getMentionReferences={node.type === CanvasNodeType.Text ? getMentionReferences : undefined}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
                             renderPanel={dialogNodeId === node.id ? renderNodePanel : undefined}
-                            renderNodeContent={node.type === CanvasNodeType.Config ? renderNodeContentPanel : undefined}
+                            renderNodeContent={node.type === CanvasNodeType.Config ? renderNodeContentPanel : isMotionConnectionKind(node.type) ? renderMotionActions : undefined}
                             onMouseDown={handleNodeMouseDown}
                             onSelectCapture={handleNodeSelectCapture}
                             onHoverStart={handleNodeHoverStart}
@@ -4928,7 +5063,13 @@ function InfiniteCanvasPage() {
                     {pendingConnectionCreate ? (
                         <ConnectionCreateMenu
                             pending={pendingConnectionCreate}
-                            sourceNode={nodeById.get(pendingConnectionCreate.connection.nodeId)}
+                            sourceNode={createSource}
+                            motionTargets={motionTargets}
+                            onChooseMotionTarget={(node) => {
+                                const connection = normalizeConnection(createSource, node, pendingConnectionCreate.connection.handleType, pendingConnectionCreate.connection.port);
+                                if (connection) connectNodes(connection);
+                                cancelPendingConnectionCreate();
+                            }}
                             onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)}
                             onModel3dOp={(op) => {
                                 const sourceId = pendingConnectionCreate.connection.nodeId;
@@ -5101,8 +5242,18 @@ function InfiniteCanvasPage() {
                     />
                 ) : null}
 
+                <input ref={motionPickerRef} type="file" accept=".glb,.fbx" hidden onChange={event=>{
+                    const target=motionPickerTarget.current, file=event.target.files?.[0];
+                    event.target.value=""; motionPickerTarget.current=null;
+                    if (!target || !file || !isMotionConnectionKind(target.type) || importingMotionCards.current.has(target.id)) return;
+                    importingMotionCards.current.add(target.id);
+                    void createModel3dFileNodes([file], [], target.position, target.type, target).finally(() => importingMotionCards.current.delete(target.id));
+                }}/>
                 <input ref={imageInputRef} type="file" multiple accept={`image/*,video/*,audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav,${MODEL3D_IMPORT_ACCEPT}`} className="hidden" onChange={handleImageInputChange} />
 
+                {pendingRigBinding?.projectId === projectId ? (
+                    <RigBindingDialog edge={pendingRigBinding.edge} nodes={nodes} connections={connections} onCancel={() => setPendingRigBinding(null)} onApply={applyRigBinding} />
+                ) : null}
                 <Modal title="转为体素" open={Boolean(voxelTarget)} centered okText="开始转换" cancelText="取消"
                     destroyOnHidden confirmLoading={submittingVoxel} onOk={submitVoxelConversion} onCancel={() => !submittingVoxel && setVoxelTarget(null)}>
                     <div className="grid gap-3 py-2">
@@ -5202,7 +5353,7 @@ function InfiniteCanvasPage() {
                 </Modal>
 
                 <Modal
-                    title={previewModel3dNode?.title || t("canvas.nodeTypes.model3d")}
+                    title={<div className="flex gap-4 items-center">{previewModel3dNode?.title || t("canvas.nodeTypes.model3d")}{previewModel3dNode?.type===CanvasNodeType.Model3d && !previewModel3dNode.metadata?.fangjingModelId && <button className="text-xs" onClick={()=>void insertMotionModel(previewModel3dNode,true).catch(e=>message.error(e.message))}>提取骨骼与动作</button>}</div>}
                     open={Boolean(previewModel3dNode?.metadata?.content)}
                     centered
                     onCancel={() => setPreviewModel3dNodeId(null)}
@@ -5213,8 +5364,9 @@ function InfiniteCanvasPage() {
                 >
                     {/* Always interactive: the point of enlarging is to orbit the model, and the canvas
                         move/interact toggle does not apply inside the modal. */}
-                    {previewModel3dNode?.metadata?.content ? (
-                        <div style={{ height: "72vh" }}>
+                    {previewModel3dNode?.type===CanvasNodeType.Skeleton ? <RigRestView node={previewModel3dNode}/> : previewModel3dNode?.metadata?.content ? (
+                        <div className="flex flex-col" style={{ height: "72vh" }}>
+                            {previewModel3dNode.metadata.rigInputs && <span className="px-3 py-1 text-xs">{motionInputs(previewModel3dNode.id,nodes,connections).map(n=>(n.type==="skeleton"?"骨骼 · ":"动作 · ")+n.title).join("　") || "无连接的骨骼与动作"}{previewModel3dNode.metadata.rigAwaitsSkeleton?"　等待连接骨骼":""}</span>}
                             <CanvasModel3dViewer
                                 src={previewModel3dNode.metadata.content}
                                 poster={previewModel3dNode.metadata.model3dPreview}

@@ -33,6 +33,7 @@ export function CanvasTopBar({
     onToggleAgent,
     onTripoSettings,
     onEditModel,
+    onPreviewVoxel,
     syncProblem,
 }: {
     title: string;
@@ -58,6 +59,7 @@ export function CanvasTopBar({
     onToggleAgent: () => void;
     onTripoSettings?: () => void;
     onEditModel?: () => void;
+    onPreviewVoxel?: () => void;
     syncProblem?: string;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
@@ -149,6 +151,7 @@ export function CanvasTopBar({
                     <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
                     {onEditModel && <Button type="text" onClick={onEditModel}>在导演台编辑</Button>}
+                    {onPreviewVoxel && <Button type="text" onClick={onPreviewVoxel}>预览体素动作</Button>}
                     {onTripoSettings ? <Button type="text" onClick={onTripoSettings}>Tripo 设置</Button> : <Button
                         type="text"
                         className="!h-10 !rounded-xl !px-3 !font-medium"

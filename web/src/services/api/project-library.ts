@@ -7,8 +7,8 @@ import type { CanvasNodeData } from "@/types/canvas";
 import { fjAction, fjRequest } from "./fangjing";
 import type { Model3dTaskKind } from "./model3d-ops";
 
-export type LibraryKind = "image" | "video" | "audio" | "text" | "model3d" | "voxel" | "file" | "director";
-export type LibraryItem = { id: string; kind: LibraryKind; name: string; url?: string; mime?: string; size?: number; resourceId?: string; modelId?: string; metadata?: { identities?: string[]; tags?: string[]; fangjingDirectorId?: string; width?: number; height?: number; taskId?: string; model3dTaskKind?: Model3dTaskKind; rigType?: string } };
+export type LibraryKind = "image" | "video" | "audio" | "text" | "model3d" | "voxel" | "file" | "director" | "skeleton" | "animation";
+export type LibraryItem = { id: string; kind: LibraryKind; name: string; url?: string; mime?: string; size?: number; resourceId?: string; modelId?: string; metadata?: { rigInfo?: NonNullable<CanvasNodeData["metadata"]>["rigInfo"]; identities?: string[]; tags?: string[]; fangjingDirectorId?: string; width?: number; height?: number; taskId?: string; model3dTaskKind?: Model3dTaskKind; rigType?: string } };
 type LibrarySnapshot = { revision: number; items: LibraryItem[] };
 
 export const useProjectLibrary = create<{ items: LibraryItem[]; online: boolean }>(() => ({ items: [], online: false }));

@@ -12,7 +12,38 @@ import {buildViewportScene} from '../core/viewport-scene';
 import {MeshWorkerClient} from '../core/worker-mesh';
 import {isEffectivelyLocked} from '../core/scene-ops';
 import type {Project,SceneNode,VoxelAsset,Vec3} from '../core/types';
-export interface ViewportProps {boxSelection?:BoxSelection|null;onBoxChange?:(bounds:VoxelBox)=>void;sceneBrush?:boolean;focusInitialSelection?:boolean;resourceLimits:ResourceLimits;project:Project;selection:string[];mode:'scene'|'voxel';tool:'translate'|'rotate'|'scale';brush:'add'|'remove'|'paint'|'pick';brushSize:number;color:string;snap:boolean;ortho:boolean;focusTick:number;source?:T.Object3D|null;onSelect:(id:string|null,multi:boolean)=>void;onTransform:(updates:Partial<SceneNode>[])=>void;onPaint:(patch:VoxelPatch)=>void;onColor:(color:string)=>void;onError:(message:string)=>void;}
+import type {BindingPreview} from './BindingPanel';
+import {jointColor,jointPositions} from '../core/voxel-rig';
+export interface ViewportProps {boxSelection?:BoxSelection|null;onBoxChange?:(bounds:VoxelBox)=>void;binding?:BindingPreview|null;bindingCell?:Vec3|null;onBindingCell?:(cell:Vec3|null)=>void;sceneBrush?:boolean;focusInitialSelection?:boolean;resourceLimits:ResourceLimits;project:Project;selection:string[];mode:'scene'|'voxel';tool:'translate'|'rotate'|'scale';brush:'add'|'remove'|'paint'|'pick';brushSize:number;color:string;snap:boolean;ortho:boolean;focusTick:number;source?:T.Object3D|null;onSelect:(id:string|null,multi:boolean)=>void;onTransform:(updates:Partial<SceneNode>[])=>void;onPaint:(patch:VoxelPatch)=>void;onColor:(color:string)=>void;onError:(message:string)=>void;}
+
+function addBindingOverlay(target:T.Mesh,binding:BindingPreview){
+ const positions=jointPositions(binding.rig),lines:number[]=[],colors:number[]=[];
+ const shades=binding.rig.joints.map((_,index)=>new T.Color(jointColor(index)));
+ binding.rig.joints.forEach(({parent},index)=>{
+  if(parent===-1)return;
+  lines.push(...positions[parent].toArray(),...positions[index].toArray());
+  colors.push(...shades[parent].toArray(),...shades[index].toArray());
+ });
+ const geometry=new T.BufferGeometry();
+ geometry.setAttribute('position',new T.Float32BufferAttribute(lines,3));
+ geometry.setAttribute('color',new T.Float32BufferAttribute(colors,3));
+ const skeleton=new T.LineSegments(geometry,new T.LineBasicMaterial({vertexColors:true,depthTest:false,depthWrite:false}));
+ skeleton.renderOrder=5;skeleton.userData.editorGeometry=true;target.add(skeleton);
+ const pointGeometry=new T.BufferGeometry().setFromPoints(positions);
+ pointGeometry.setAttribute('color',new T.Float32BufferAttribute(shades.flatMap(color=>color.toArray()),3));
+ const points=new T.Points(pointGeometry,new T.PointsMaterial({vertexColors:true,size:7,sizeAttenuation:false,depthTest:false,depthWrite:false}));
+ points.renderOrder=6;points.userData.editorGeometry=true;target.add(points);
+ const size=binding.asset.voxelSize*1.03;
+ const marker=new T.Mesh(new T.BoxGeometry(size,size,size),new T.MeshBasicMaterial({color:'#fff2cb',wireframe:true,depthTest:false,depthWrite:false}));
+ marker.userData.editorGeometry=true;marker.renderOrder=7;marker.visible=false;marker.raycast=()=>{};target.add(marker);
+ return marker;
+}
+
+function moveBindingMarker(marker:T.Mesh|undefined,binding:BindingPreview|null|undefined,cell:Vec3|null|undefined){
+ if(!marker)return;
+ marker.visible=!!(binding?.tinted&&cell);
+ if(binding&&cell)marker.position.fromArray(cell.map((value,index)=>binding.asset.origin[index]+(value+.5)*binding.asset.voxelSize));
+}
 function disposeMaterials(root:T.Object3D){const materials=new Set<T.Material>();root.traverse((o:any)=>{if(o.material)for(const m of Array.isArray(o.material)?o.material:[o.material])materials.add(m);if(o.userData.editorGeometry)o.geometry?.dispose();if(o instanceof T.InstancedMesh)o.dispose();});for(const m of materials)m.dispose();}
 function disposeSource(root:T.Object3D){const geometry=new Set<T.BufferGeometry>(),materials=new Set<T.Material>(),textures=new Set<T.Texture>();root.traverse((o:any)=>{if(o.geometry)geometry.add(o.geometry);if(o.material)for(const m of Array.isArray(o.material)?o.material:[o.material]){materials.add(m);for(const value of Object.values(m))if(value instanceof T.Texture)textures.add(value);}});for(const g of geometry)g.dispose();for(const m of materials)m.dispose();for(const t of textures)t.dispose();}
 function frameContent(s:any,selectedId?:string){if(!s?.content)return;let target=s.content as T.Object3D;if(selectedId)s.content.traverse((object:T.Object3D)=>{if(object.userData.nodeId===selectedId)target=object;});const box=new T.Box3().setFromObject(target);if(box.isEmpty())return;const center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()).length();s.orbit.target.copy(center);s.camera.position.copy(center).add(new T.Vector3(-.75,.65,-1).multiplyScalar(Math.max(size,.5)));s.camera.far=Math.max(2000,size*20);s.camera.near=Math.max(.001,Math.min(.1,size/10000));if(s.camera instanceof T.OrthographicCamera)s.camera.zoom=15/Math.max(size,1);s.camera.updateProjectionMatrix();s.orbit.update();s.dirty=true;}
@@ -86,12 +117,13 @@ export default function Viewport(props:ViewportProps){
   if(e.button!==0||last.dragged||gizmo.dragging||gizmo.axis||Math.hypot(e.clientX-last.x,e.clientY-last.y)>dragThreshold)return;
   const p=latest.current,s=state.current;if(!s?.content||p.source||s.loading||s.failed||p.boxSelection)return;
   const hit=s.content===last.content?last.hit:hitModel(e);
- if(p.mode==='scene'&&!p.sceneBrush){if(hit?.instanceId!==undefined&&hit.object.userData.instanceNodeIds){p.onSelect(hit.object.userData.instanceNodeIds[hit.instanceId]??null,e.shiftKey);return;}let obj:T.Object3D|undefined=hit?.object;while(obj&&!obj.userData.nodeId)obj=obj.parent??undefined;p.onSelect(obj?.userData.nodeId??null,e.shiftKey);return;}
+ if(p.mode==='scene'&&!p.sceneBrush&&!p.binding?.tinted){if(hit?.instanceId!==undefined&&hit.object.userData.instanceNodeIds){p.onSelect(hit.object.userData.instanceNodeIds[hit.instanceId]??null,e.shiftKey);return;}let obj:T.Object3D|undefined=hit?.object;while(obj&&!obj.userData.nodeId)obj=obj.parent??undefined;p.onSelect(obj?.userData.nodeId??null,e.shiftKey);return;}
  const n=p.project.nodes.find(n=>n.id===p.selection[0]),a=p.project.assets.find(a=>a.id===editingAssetId(n,p.mode));if(!a||!n||isEffectivelyLocked(p.project,n.id))return;
  if(p.mode==='scene'&&hit){let target:T.Object3D|undefined=hit.object;while(target&&!target.userData.nodeId)target=target.parent??undefined;const hitId=hit.instanceId!==undefined?hit.object.userData.instanceNodeIds?.[hit.instanceId]:target?.userData.nodeId;if(hitId!==n.id){if(hitId)p.onSelect(hitId,false);return;}}
- if(!hit||!hit.face)return;
+ if(!hit||!hit.face){if(p.binding?.tinted)p.onBindingCell?.(null);return;}
  const point=hit.object.worldToLocal(hit.point.clone()).toArray() as Vec3;
  const target=faceCell(a,point,hit.face.normal.toArray() as Vec3);if(!target)return;
+ if(p.binding?.tinted){p.onBindingCell?.(target.cell);return;}
  if(p.brush==='pick'){p.onColor(a.cells[target.cell.join(',')]);return;}
  try{const patch=applyVoxelBrush(a,target.cell,target.step,p.brush,p.color,p.brushSize);if(patch)p.onPaint(patch);}catch(error){p.onError(error instanceof Error?error.message:String(error));}
  };
@@ -106,15 +138,25 @@ export default function Viewport(props:ViewportProps){
  state.current={scene,renderer,camera,orbit,gizmo,pivot,worker,content:null,assets:[],requested:new Set<VoxelAsset>(),source:false,loading:false,boxHelper,initialized:false,dirty:true,failed:false};const obs=new ResizeObserver(resize);obs.observe(el);resize();let frame=0,last=performance.now(),frames=0;const draw=()=>{frame=requestAnimationFrame(draw);if(document.hidden)return;orbit.update();const s=state.current;if(s.dirty||gizmo.dragging){renderer.render(scene,s.camera);s.dirty=false;frames++;}const now=performance.now();if(now-last>=1000){setStats({fps:Math.round(frames*1000/(now-last)),triangles:renderer.info.render.triangles,calls:renderer.info.render.calls});frames=0;last=now;}};draw();
  return()=>{cancelAnimationFrame(frame);obs.disconnect();canvas.removeEventListener('pointerdown',down,true);canvas.removeEventListener('pointermove',move,true);canvas.removeEventListener('pointerup',markGizmo,true);canvas.removeEventListener('pointerup',click);canvas.removeEventListener('pointercancel',cancelGesture,true);canvas.removeEventListener('lostpointercapture',cancelGesture);canvas.removeEventListener('contextmenu',preventRightAction,true);state.current.boxVisual?.dispose();orbit.dispose();gizmo.dispose();worker.dispose();if(state.current.content){if(state.current.source)disposeSource(state.current.content);else disposeMaterials(state.current.content);}renderer.dispose();canvas.remove();};},[]);
  useEffect(()=>{const s=state.current;if(!s)return;let alive=true;s.loading=true;s.failed=false;setRenderError('');setLoading(true);const selectedNode=props.project.nodes.find(n=>n.id===props.selection[0]);const selectedAsset=props.project.assets.find(a=>a.id===editingAssetId(selectedNode,props.mode));const visibleIds=visibleAssetIds(props.project);const assets=props.source?[]:props.mode==='voxel'?(selectedAsset?[selectedAsset]:[]):props.project.assets.filter(a=>visibleIds.has(a.id));
+ const binding=!props.source&&props.binding?.asset===selectedAsset?props.binding:null;
+ const tinted=binding?.tinted;
  void (async()=>{try{for(const a of assets)s.requested.add(a);const geometries=await Promise.all(assets.map(a=>s.worker.get(a)));if(!alive)return;const geo=new Map(assets.map((a,i)=>[a.id,geometries[i]]));let content:T.Object3D;
  if(props.source)content=props.source.clone(true);else if(props.mode==='voxel'){content=new T.Group();if(selectedAsset)content.add(new T.Mesh(geo.get(selectedAsset.id),new T.MeshStandardMaterial({vertexColors:true,roughness:1})));}
  else {content=buildViewportScene(props.project,(a:VoxelAsset)=>geo.get(a.id)!,props.selection);content.traverse((o:T.Object3D)=>{if(o.userData.kind==='spawn'||o.userData.kind==='trigger'){const marker=new T.Mesh(o.userData.kind==='spawn'?new T.ConeGeometry(.2,.6,8):new T.BoxGeometry(1,1,1),new T.MeshBasicMaterial({color:o.userData.kind==='spawn'?'#a5e3bb':'#f6bf74',wireframe:o.userData.kind==='trigger',transparent:true,opacity:.8}));marker.userData.editorGeometry=true;marker.position.y=o.userData.kind==='spawn'?.3:.5;o.add(marker);}});}
- s.boxVisual?.dispose();s.boxVisual=null;s.gizmo.detach();if(s.content){s.scene.remove(s.content);if(!s.source)disposeMaterials(s.content);else if(s.source!==props.source)disposeSource(s.content);}const previous=s.assets as VoxelAsset[];s.content=content;s.source=props.source;s.assets=assets;s.scene.add(content);content.updateMatrixWorld(true);for(const a of s.requested as Set<VoxelAsset>)if(!assets.includes(a)){s.worker.release(a);s.requested.delete(a);}
- s.boxHelper.visible=false;if(props.mode==='scene'&&!props.source){let target:T.Object3D|undefined;content.traverse(o=>{if(o.userData.nodeId===props.selection[0])target=o;});if(target&&selectedNode&&!isEffectivelyLocked(props.project,selectedNode.id)){s.pivot.position.copy(target.getWorldPosition(new T.Vector3()));s.pivot.rotation.set(0,0,0);s.pivot.scale.set(1,1,1);if(!latest.current.boxSelection&&!props.sceneBrush)s.gizmo.attach(s.pivot);s.boxHelper.box.setFromObject(target);s.boxHelper.visible=!s.boxHelper.box.isEmpty()&&!latest.current.boxSelection;
+ let bindingTarget:T.Mesh|undefined;
+ if(binding){
+  content.traverse(o=>{if(o instanceof T.Mesh&&(props.mode==='voxel'||o.userData.nodeId===selectedNode?.id))bindingTarget=o;});
+  if(bindingTarget&&tinted){s.requested.add(tinted);const geometry=await s.worker.get(tinted);if(!alive){disposeMaterials(content);return;}bindingTarget.geometry=geometry;assets.push(tinted);}
+ }
+ s.boxVisual?.dispose();s.boxVisual=null;s.gizmo.detach();if(s.content){s.scene.remove(s.content);if(!s.source)disposeMaterials(s.content);else if(s.source!==props.source)disposeSource(s.content);}s.content=content;s.source=props.source;s.assets=assets;s.scene.add(content);content.updateMatrixWorld(true);for(const a of s.requested as Set<VoxelAsset>)if(!assets.includes(a)){s.worker.release(a);s.requested.delete(a);}
+ s.boxHelper.visible=false;if(props.mode==='scene'&&!props.source){let target:T.Object3D|undefined;content.traverse(o=>{if(o.userData.nodeId===props.selection[0])target=o;});if(target&&selectedNode&&!isEffectivelyLocked(props.project,selectedNode.id)){s.pivot.position.copy(target.getWorldPosition(new T.Vector3()));s.pivot.rotation.set(0,0,0);s.pivot.scale.set(1,1,1);if(!latest.current.boxSelection&&!props.sceneBrush&&!tinted)s.gizmo.attach(s.pivot);s.boxHelper.box.setFromObject(target);s.boxHelper.visible=!s.boxHelper.box.isEmpty()&&!latest.current.boxSelection;
  const box=latest.current.boxSelection;if(box&&box.nodeId===selectedNode.id&&selectedAsset&&target instanceof T.Mesh){s.boxVisual=new BoxSelectionVisual(target,selectedAsset,s.scene,s.camera,s.renderer.domElement,s.orbit,box,bounds=>latest.current.onBoxChange?.(bounds),()=>{s.dirty=true;});}}}
  if(!s.initialized||s.lastMode!==props.mode||s.lastSource!==props.source||s.lastFocusTick!==latest.current.focusTick){const firstSelection=props.focusInitialSelection&&!s.framedInitialSelection?props.selection[0]:undefined;frameContent(s,firstSelection);if(firstSelection)s.framedInitialSelection=true;s.initialized=true;}s.lastFocusTick=latest.current.focusTick;s.lastMode=props.mode;s.lastSource=props.source;s.dirty=true;
+ s.bindingMarker=bindingTarget&&binding?addBindingOverlay(bindingTarget,binding):undefined;
+ moveBindingMarker(s.bindingMarker,binding,latest.current.bindingCell);
  }catch(e){if(alive){const message=e instanceof Error?e.message:String(e);s.failed=true;setRenderError(message);latest.current.onError(message);}}finally{if(alive){s.loading=false;setLoading(false);}}})();return()=>{alive=false;};
- },[props.project,props.selection,props.mode,props.source,props.resourceLimits,props.sceneBrush,!!props.boxSelection]);
+ },[props.project,props.selection,props.mode,props.source,props.resourceLimits,props.sceneBrush,props.binding,!!props.boxSelection]);
+ useEffect(()=>{const s=state.current;if(s){moveBindingMarker(s.bindingMarker,props.binding,props.bindingCell);s.dirty=true;}},[props.binding,props.bindingCell]);
  useEffect(()=>{if(props.boxSelection)state.current?.boxVisual?.update(props.boxSelection);},[props.boxSelection]);
  // All controls share the canvas so pointer capture cannot strand OrbitControls.
  useEffect(()=>{const s=state.current;if(!s)return;const active=!!props.boxSelection;s.gizmo.enabled=!active;if(active)s.gizmo.detach();s.dirty=true;},[!!props.boxSelection]);

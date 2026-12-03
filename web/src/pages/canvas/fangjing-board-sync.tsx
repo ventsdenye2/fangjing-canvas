@@ -4,6 +4,8 @@ import { fjAction, fjRequest, watchFangjing, type Board, type FjState } from "@/
 import { publishLibraryBlob } from "@/services/api/project-library";
 import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
+import { isMotionConnectionKind } from "@/lib/canvas/canvas-node-geometry";
+import type { CanvasNodeMetadata } from "@/types/canvas";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import CanvasProjectPage from "./project";
 import { rememberFangjingBoard } from "./fangjing-entry";
@@ -52,7 +54,7 @@ export function FangjingCanvasProject() {
         };
     }, [hydrated, id, local]);
     if (!hydrated || (!local && checked !== id)) return <main className="p-8">正在读取画布…</main>;
-    return <CanvasProjectPage />;
+    return <CanvasProjectPage key={id} />;
 }
 
 const resourceUrls = new Map<string, string>();
@@ -62,18 +64,25 @@ function resourceUrl(key?: string, current = "") {
     return current.startsWith("blob:") || !current ? (key && resourceUrls.get(key)) || "" : current;
 }
 
+function rigContent(source: NonNullable<CanvasNodeMetadata["rigSource"]>) {
+    return source.resourceId ? `/api/resources/${encodeURIComponent(source.resourceId)}` : source.content;
+}
+
 function pendingMedia(project: Pick<CanvasProject, "nodes">) {
     const pending = new Map<string, { name: string; mime?: string }>();
     function add(key: string | undefined, content: string | undefined, name: string, mime?: string) {
         if (key && !resourceUrl(key, content)) pending.set(key, { name, mime });
     }
-    for (const node of project.nodes) {
+    function addNode(node: CanvasProject["nodes"][number]) {
         const data = node.metadata;
-        if (!data) continue;
-        add(data.storageKey, data.content, node.title, data.mimeType);
+        if (!data) return;
+        add(data.storageKey, isMotionConnectionKind(node.type) ? rigContent(data) : data.content, node.title, data.mimeType);
+        if (data.rigSource) add(data.rigSource.storageKey, rigContent(data.rigSource), `${node.title}-source`, data.rigSource.mimeType);
         add(data.model3dPreviewKey, data.model3dPreview, `${node.title}-preview`, "image/png");
         for (const [index, image] of (data.images || []).entries()) add(image.storageKey, image.content, `${node.title}-${index + 1}`, image.mimeType);
+        if (data.generatedOutput) addNode(data.generatedOutput);
     }
+    project.nodes.forEach(addNode);
     return pending;
 }
 
@@ -91,7 +100,10 @@ async function persistMedia(pending: ReturnType<typeof pendingMedia>) {
 function portableNode(node: CanvasProject["nodes"][number]): CanvasProject["nodes"][number] {
     if (!node.metadata) return node;
     const metadata = { ...node.metadata };
-    metadata.content = resourceUrl(metadata.storageKey, metadata.content) || undefined;
+    metadata.content = resourceUrl(metadata.storageKey, isMotionConnectionKind(node.type) ? rigContent(metadata) : metadata.content) || undefined;
+    if (metadata.rigSource) {
+        metadata.rigSource = { ...metadata.rigSource, content: resourceUrl(metadata.rigSource.storageKey, rigContent(metadata.rigSource)) || undefined };
+    }
     metadata.model3dPreview = resourceUrl(metadata.model3dPreviewKey, metadata.model3dPreview) || undefined;
     if (metadata.images) metadata.images = metadata.images.map((image) => ({ ...image, content: resourceUrl(image.storageKey, image.content) }));
     if (metadata.generatedOutput) metadata.generatedOutput = portableNode(metadata.generatedOutput);

@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -57,8 +58,8 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
 
     useLayoutEffect(() => {
         scaleRef.current = viewport.k;
-        if (!panState.current.isPanning) lastPublished.current = viewport;
-        else if (nextViewportRef.current) drawLiveViewport(nextViewportRef.current);
+        lastPublished.current = viewport;
+        drawLiveViewport(viewport);
     }, [viewport]);
 
     function drawLiveViewport(next: ViewportTransform) {
@@ -114,20 +115,29 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
 
         const delta = -event.deltaY;
         const factor = Math.pow(1.1, delta / 100);
-        const newScale = Math.min(Math.max(viewport.k * factor, 0.05), 5);
+        const current = nextViewportRef.current ?? viewport;
+        const newScale = Math.min(Math.max(current.k * factor, 0.05), 5);
         const rect = containerRef.current?.getBoundingClientRect();
         if (!rect) return;
 
         const mouseX = event.clientX - rect.left;
         const mouseY = event.clientY - rect.top;
-        const worldX = (mouseX - viewport.x) / viewport.k;
-        const worldY = (mouseY - viewport.y) / viewport.k;
+        const worldX = (mouseX - current.x) / current.k;
+        const worldY = (mouseY - current.y) / current.k;
 
-        onViewportChange({
+        const next = {
             x: mouseX - worldX * newScale,
             y: mouseY - worldY * newScale,
             k: newScale,
-        });
+        };
+        if (panState.current.isPanning) {
+            panState.current.initialX += next.x - current.x;
+            panState.current.initialY += next.y - current.y;
+            nextViewportRef.current = next;
+            flushSync(() => onViewportChange(next));
+        } else {
+            onViewportChange(next);
+        }
     };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -191,11 +201,13 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
                 frameRef.current = null;
                 const next = nextViewportRef.current;
                 if (!next) return;
-                drawLiveViewport(next);
                 const previous = lastPublished.current;
                 if (callbacks.current.trackPanFrames || Math.abs(previous.x - next.x) >= PAN_CULL_STEP || Math.abs(previous.y - next.y) >= PAN_CULL_STEP) {
-                    lastPublished.current = next;
-                    callbacks.current.onViewportChange(next);
+                    // The imperative transform can only move within the overscan of the committed render.
+                    // Commit the new transform and its matching node/edge cull set together after a large jump.
+                    flushSync(() => callbacks.current.onViewportChange(next));
+                } else {
+                    drawLiveViewport(next);
                 }
             });
         };
@@ -209,12 +221,9 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             }
             const next = nextViewportRef.current;
             nextViewportRef.current = null;
-            if (next) {
-                drawLiveViewport(next);
-                if (next !== lastPublished.current) callbacks.current.onViewportChange(next);
-            }
-            if (deselect && !panState.current.hasMoved && panState.current.startedOnBackground) callbacks.current.onCanvasDeselect?.();
             panState.current.isPanning = false;
+            if (next && next !== lastPublished.current) flushSync(() => callbacks.current.onViewportChange(next));
+            if (deselect && !panState.current.hasMoved && panState.current.startedOnBackground) callbacks.current.onCanvasDeselect?.();
             setIsPanning(false);
             document.body.style.cursor = "";
         };

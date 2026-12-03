@@ -431,6 +431,25 @@ test('staged voxel saves apply atomically and isolate canvas, model and library 
         assert.deepEqual((await read(`/api/boards/${board.id}`)).nodes, afterCurrent.nodes);
         await action('history.undo');
         assert.deepEqual((await read(`/api/boards/${board.id}`)).nodes, [left, right]);
+
+        const {result:{assetIds:[motionFile]}} = await action('asset.import',{files:[{name:'motion.fbx',data:Buffer.from('test-file').toString('base64')}]});
+        const info = { joints:['Root'], parents:[-1] };
+        const parts = [{type:'skeleton',name:'Skeleton',info},{type:'animation',name:'Wave',info:{...info,clipIndex:0,duration:1}}];
+        await action('asset.motionParts',{assetId:motionFile,parts});
+        await action('asset.motionParts',{assetId:motionFile,parts});
+        const assets=(await read('/api/library')).items.filter(i=>i.resourceId===motionFile && ['skeleton','animation'].includes(i.kind));
+        assert.equal(assets.length,2);
+        for (const p of parts) await action('board.node.upsert',{boardId:board.id,node:{id:p.type,type:p.type,title:p.name,metadata:{resourceId:motionFile,rigInfo:p.info}}});
+        const rigged=structuredClone(source);
+        rigged.assets[0].rig={joints:[{name:'Root',parent:-1,position:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}],clips:[]};
+        rigged.assets[0].owners={'0,0,0':0};
+        const motion={inputs:[{id:'skeleton',kind:'skeleton'}],expectedEdges:[]};
+        await action('model.editVersion',{...starting,editedProject:rigged,mode:'current',motion:{...motion,expectedEdges:['skeleton/stale']}},409);
+        await action('model.editVersion',{...starting,editedProject:rigged,mode:'current',motion});
+        const boundBoard=await read(`/api/boards/${board.id}`);
+        assert.deepEqual(boundBoard.edges.map(e=>[e.fromNodeId,e.toNodeId,e.kind]),[['skeleton',left.id,'skeleton']]);
+        assert.deepEqual(boundBoard.nodes.find(n=>n.id===left.id).metadata.rigInputs,['skeleton/skeleton']);
+        assert.equal(boundBoard.nodes.find(n=>n.id===right.id).metadata.fangjingModelId,modelId);
     } finally {
         await new Promise((resolve) => server.close(resolve));
         await rm(dataDir, { recursive: true, force: true });

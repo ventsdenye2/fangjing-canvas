@@ -1,19 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { ThreeEvent } from "@react-three/fiber";
-import { Box3, BufferAttribute, BufferGeometry, Color, Euler, Matrix4, MathUtils, Quaternion, Vector3 } from "three";
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useFrame, type ThreeEvent } from "@react-three/fiber";
+import { Box3, BufferAttribute, BufferGeometry, Color, Euler, Matrix4, MathUtils, Mesh, Quaternion, Vector3 } from "three";
 // The shared surface mesher is browser-safe and independent of the studio server.
-// @ts-expect-error the shared ESM mesher is consumed by both JavaScript and TypeScript applications
-import { generateMergedFaces } from "../../../../studio/geometry/voxel-surface.mjs";
+import { generateMergedFaces, type SurfaceQuad } from "../../../../studio/geometry/voxel-surface.mjs";
 import type { DirectorObject } from "../schema/directorProject";
 import { useDirectorStore } from "../store/directorStore";
 import { editVoxel, notifyVoxelError, resolveInstanceModel, studioRequest, useVoxelStudio, type Vec, type VoxelAsset, type VoxelModel, type VoxelNode } from "../io/voxelStudio";
+import { useAnimationPlayer } from "./objectAnimation";
+import { createVoxelPose } from "./voxelPose";
 
-type Face = { origin: Vec; normal: Vec; u: Vec; v: Vec; color: string };
+type Face = SurfaceQuad;
+type Phase = { key?: string; time: number; tick: number };
 const corners = [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]];
 const degrees = (rotation: Vec) => rotation.map(MathUtils.degToRad) as Vec;
 
-function buildSurface(asset: VoxelAsset) {
-  const faces: Face[] = generateMergedFaces(asset);
+function buildSurface(asset: VoxelAsset, faces: Face[]) {
   const positions = new Float32Array(faces.length * 18);
   const colors = new Float32Array(positions.length);
   const normals = new Float32Array(positions.length);
@@ -33,6 +34,27 @@ function buildSurface(asset: VoxelAsset) {
   geometry.setAttribute("normal", new BufferAttribute(normals, 3));
   geometry.setAttribute("color", new BufferAttribute(colors, 3));
   return geometry;
+}
+
+function buildOwnedSurfaces(asset: VoxelAsset) {
+  const faces: Face[] = generateMergedFaces(asset, !!asset.rig);
+  const owned = new Map<number, Face[]>();
+  for (const face of faces) {
+    const owner = face.owner ?? -1;
+    const group = owned.get(owner);
+    if (group) group.push(face);
+    else owned.set(owner, [face]);
+  }
+  return Array.from(owned, ([owner, group]) => ({ owner, geometry: buildSurface(asset, group) }));
+}
+
+function clipEntries(asset: VoxelAsset) {
+  const occurrences = new Map<string, number>();
+  return asset.rig?.clips.map(clip => {
+    const index = occurrences.get(clip.name) ?? 0;
+    occurrences.set(clip.name, index + 1);
+    return [JSON.stringify([clip.name, index]), clip] as const;
+  }) ?? [];
 }
 
 const cachedModels = new Map<string, Promise<VoxelModel>>();
@@ -75,12 +97,39 @@ function meshBounds(model: VoxelModel) {
   return bounds;
 }
 
-function VoxelSurface({ asset, node, object }: { asset: VoxelAsset; node: VoxelNode; object: DirectorObject }) {
-  const geometry = useMemo(() => buildSurface(asset), [asset]);
+function VoxelSurface({ asset, node, object, phase }: { asset: VoxelAsset; node: VoxelNode; object: DirectorObject; phase: MutableRefObject<Phase> }) {
+  const surfaces = useMemo(() => buildOwnedSurfaces(asset), [asset]);
+  const poses = useMemo(() => asset.rig && createVoxelPose(asset.rig), [asset.rig]);
+  const clips = useMemo(() => new Map(clipEntries(asset)), [asset.rig]);
+  const meshes = useRef(new Map<number, Mesh>());
+  const marker = useRef<Mesh>(null);
+  const markerMatrix = useMemo(() => new Matrix4(), []);
+  const lastTick = useRef(-1);
   const picked = useVoxelStudio(state => state.pick?.objectId === object.id && state.pick.nodeId === node.id ? state.pick : null);
-  useEffect(() => () => geometry.dispose(), [geometry]);
+  useEffect(() => () => surfaces.forEach(surface => surface.geometry.dispose()), [surfaces]);
+  useEffect(() => { lastTick.current = -1; }, [poses, surfaces]);
   const markerPosition = picked?.cell.map((coordinate, i) => asset.origin[i] + (coordinate + 0.5) * asset.voxelSize) as Vec | undefined;
   const markerSize = asset.voxelSize * 1.025;
+  const pickedOwner = picked ? asset.owners?.[picked.cell.join(',')] : undefined;
+  useFrame(() => {
+    const { tick, key, time } = phase.current;
+    if (poses && tick !== lastTick.current) {
+      poses.sample(key ? clips.get(key) : undefined, time);
+      for (const [owner, mesh] of meshes.current) {
+        if (!poses.matrices[owner]) continue;
+        mesh.matrix.copy(poses.matrices[owner]);
+        mesh.matrixWorldNeedsUpdate = true;
+      }
+      lastTick.current = tick;
+    }
+    if (marker.current && markerPosition) {
+      markerMatrix.makeTranslation(...markerPosition);
+      const transform = pickedOwner === undefined ? undefined : poses?.matrices[pickedOwner];
+      if (transform) markerMatrix.premultiply(transform);
+      marker.current.matrix.copy(markerMatrix);
+      marker.current.matrixWorldNeedsUpdate = true;
+    }
+  });
 
   function onClick(event: ThreeEvent<MouseEvent>) {
     if (event.delta > 5 || !event.face) return;
@@ -98,10 +147,11 @@ function VoxelSurface({ asset, node, object }: { asset: VoxelAsset; node: VoxelN
   }
   return (
     <>
-      <mesh geometry={geometry} onClick={onClick} name={"voxel:" + node.name}>
+      {surfaces.map(({ owner, geometry }) => <mesh key={owner} geometry={geometry} onClick={onClick} name={"voxel:" + node.name} matrixAutoUpdate={!poses}
+        ref={mesh => { if (mesh) meshes.current.set(owner, mesh); else meshes.current.delete(owner); }}>
         <meshStandardMaterial vertexColors roughness={0.85} />
-      </mesh>
-      {markerPosition ? <mesh position={markerPosition} raycast={() => null} userData={{ hideFromViewportCapture: true }}>
+      </mesh>)}
+      {markerPosition ? <mesh ref={marker} matrixAutoUpdate={false} raycast={() => null} userData={{ hideFromViewportCapture: true }}>
         <boxGeometry args={[markerSize, markerSize, markerSize]} />
         <meshBasicMaterial color="#ffd29a" wireframe transparent opacity={0.9} depthTest={false} />
       </mesh> : null}
@@ -128,6 +178,20 @@ export function VoxelSceneModel({ object, normalize }: { object: DirectorObject;
     return () => { active = false; };
   }, [modelId, normalize, object.voxel?.modelId, revision]);
   const normalization = object.voxel?.normalization ?? fixedFrame.current?.transform;
+  const animations = useMemo(() => {
+    const available = new Map<string, { name: string; duration: number; key: string }>();
+    for (const asset of model?.project.assets ?? []) for (const [key, clip] of clipEntries(asset)) {
+      const previous = available.get(key);
+      if (!previous || clip.duration > previous.duration) available.set(key, { name: clip.name, duration: clip.duration, key });
+    }
+    return [...available.values()];
+  }, [model]);
+  const phase = useRef<Phase>({ time: 0, tick: 0 });
+  useAnimationPlayer(object.id, `voxel:${model?.id ?? ''}`, animations, (_, index, time) => {
+    phase.current.key = animations[index]?.key;
+    phase.current.time = time;
+    phase.current.tick++;
+  });
   if (!model || !normalization) return null;
   const assets = new Map(model.project.assets.map(asset => [asset.id, asset]));
   const childNodes = new Map<string | undefined, VoxelNode[]>();
@@ -140,7 +204,7 @@ export function VoxelSceneModel({ object, normalize }: { object: DirectorObject;
     if (!node.visible) return null;
     const asset = node.assetId && assets.get(node.assetId);
     return <group key={node.id} position={node.position} rotation={degrees(node.rotation)} scale={node.scale}>
-      {asset ? <VoxelSurface asset={asset} node={node} object={object} /> : null}
+      {asset ? <VoxelSurface asset={asset} node={node} object={object} phase={phase} /> : null}
       {childNodes.get(node.id)?.map(draw)}
     </group>;
   }

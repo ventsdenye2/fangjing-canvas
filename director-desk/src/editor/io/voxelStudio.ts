@@ -3,10 +3,11 @@ import type { DirectorAssetRef, DirectorObject } from "../schema/directorProject
 import { useDirectorStore } from "../store/directorStore";
 import { flushStudioDirector, reloadStudioDirector } from "./studioSync";
 import type { HostCanvasAsset } from "./hostBridge";
+import type { VoxelRig } from "../../../../studio/geometry/rig.mjs";
 
 export type Vec = [number, number, number];
 export type VoxelNode = { id: string; name: string; assetId?: string; parentId?: string; visible: boolean; locked: boolean; position: Vec; rotation: Vec; scale: Vec };
-export type VoxelAsset = { id: string; name: string; dimensions: Vec; origin: Vec; voxelSize: number; cells: Record<string, string> };
+export type VoxelAsset = { id: string; name: string; dimensions: Vec; origin: Vec; voxelSize: number; cells: Record<string, string>; rig?: VoxelRig; owners?: Record<string,number> };
 export type VoxelModel = { id: string; name: string; project: { updatedAt: string; assets: VoxelAsset[]; nodes: VoxelNode[] }; scope?: { nodeIds?: string[]; bounds?: { min: Vec; max: Vec } } };
 export type VoxelBrush = "paint" | "add" | "delete";
 export type VoxelPick = { objectId: string; nodeId: string; cell: Vec; normal: Vec };
@@ -106,13 +107,13 @@ export function resolveVoxelCanvasOrigin(query: URLSearchParams, sourceNodeId: s
   return { boardId, deskNodeId, sourceNodeId: source?.sourceNodeId ?? sourceNodeId };
 }
 
-export async function attachVoxelModel(modelId: string, options: { objectId?: string; name?: string; sourceAssetIds?: string[] } = {}) {
+export async function attachVoxelModel(modelId: string, { select = true, ...options }: { objectId?: string; name?: string; sourceAssetIds?: string[]; select?: boolean } = {}) {
   const directorId = useVoxelStudio.getState().directorId;
   if (!directorId || !await flushStudioDirector()) throw new Error("请先同步当前导演场景");
   const result = await studioAction<{ objectId?: string; id?: string }>("director.voxel.attach", { directorId, modelId, ...options });
   await Promise.all([reloadStudioDirector(), refreshVoxelStudio()]);
   const id = result.objectId ?? result.id ?? options.objectId;
-  if (id) useDirectorStore.getState().selectObject(id);
+  if (id && select) useDirectorStore.getState().selectObject(id);
 }
 
 export async function waitForVoxelJob(id: string, onProgress: (job: StudioJob) => void) {

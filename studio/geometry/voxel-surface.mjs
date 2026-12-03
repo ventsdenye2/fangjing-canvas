@@ -1,13 +1,13 @@
 // Adapted from Voxel Studio (MIT). See LICENSE.
 import { DEFAULT_RESOURCE_LIMITS, getResourceLimits, assertBudget } from './resource-limits.mjs';
 export const MAX_MERGED_QUADS = DEFAULT_RESOURCE_LIMITS.mergedQuads;
-/** Greedy same-color surface meshing with one bounded 2D mask at a time. */
-export function generateMergedFaces(asset) {
+/** Greedy surface meshing with one bounded 2D mask at a time. */
+export function generateMergedFaces(asset, separateOwners = false, limit = getResourceLimits().mergedQuads) {
     const quads = [];
+    const owners = separateOwners ? asset.owners : undefined;
     const keys = Object.keys(asset.cells);
     if (!keys.length)
         return quads;
-    const limit = getResourceLimits().mergedQuads;
     const [width, height, depth] = asset.dimensions;
     const planeSize = width * height;
     const strides = [1, width, planeSize];
@@ -35,11 +35,20 @@ export function generateMergedFaces(asset) {
             coordinate[0] = index % width;
             coordinate[1] = Math.floor(index / width) % height;
             coordinate[2] = Math.floor(index / planeSize);
+            const owner = owners?.[coordinate.join(',')];
             for (const sign of signs) {
                 const neighborAxis = coordinate[axis] + sign;
                 const neighbor = index + stride * sign;
-                if (neighborAxis >= 0 && neighborAxis < asset.dimensions[axis] && (bitmap[neighbor >>> 3] & (1 << (neighbor & 7))))
-                    continue;
+                if (neighborAxis >= 0 && neighborAxis < asset.dimensions[axis] && (bitmap[neighbor >>> 3] & (1 << (neighbor & 7)))) {
+                    if (!owners)
+                        continue;
+                    coordinate[axis] = neighborAxis;
+                    const sameOwner = owners[coordinate.join(',')] === owner;
+                    coordinate[axis] -= sign;
+                    // Each moving part retains both sides of a boundary with another part.
+                    if (sameOwner)
+                        continue;
+                }
                 const plane = coordinate[axis] + (sign > 0 ? 1 : 0);
                 const sliceKey = plane * 2 + (sign > 0 ? 1 : 0);
                 let slice = slices.get(sliceKey);
@@ -54,19 +63,22 @@ export function generateMergedFaces(asset) {
         for (const [sliceKey, cells] of slices) {
             const sign = sliceKey % 2 === 1 ? 1 : -1;
             const plane = Math.floor(sliceKey / 2);
-            const palette = [''];
+            const palette = [null];
             const colorIds = new Map();
             const point = [0, 0, 0];
             point[axis] = plane - (sign > 0 ? 1 : 0);
             for (const index of cells) {
                 point[uAxis] = index % columns;
                 point[vAxis] = Math.floor(index / columns);
-                const color = asset.cells[point.join(',')].toLowerCase();
-                let colorId = colorIds.get(color);
+                const key = point.join(',');
+                const color = asset.cells[key].toLowerCase();
+                const owner = owners?.[key];
+                const match = owners ? `${color}:${owner}` : color;
+                let colorId = colorIds.get(match);
                 if (!colorId) {
                     colorId = palette.length;
-                    palette.push(color);
-                    colorIds.set(color, colorId);
+                    palette.push(owners ? { color, owner } : { color });
+                    colorIds.set(match, colorId);
                 }
                 mask[index] = colorId;
             }
@@ -100,7 +112,7 @@ export function generateMergedFaces(asset) {
                     u[uAxis] = width;
                     v[vAxis] = height;
                     normal[axis] = sign;
-                    quads.push({ origin, u: sign > 0 ? u : v, v: sign > 0 ? v : u, normal, color: palette[colorId] });
+                    quads.push({ origin, u: sign > 0 ? u : v, v: sign > 0 ? v : u, normal, ...palette[colorId] });
                     assertBudget(quads.length, limit, '单个资产合并表面数');
                     for (let dy = 0; dy < height; dy++)
                         mask.fill(0, x + (y + dy) * columns, x + width + (y + dy) * columns);

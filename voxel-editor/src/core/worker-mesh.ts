@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { VoxelAsset } from './types';
+import type { VoxelAsset, VoxelRig } from './types';
 import {getResourceLimits,type ResourceLimits} from './resource-limits';
 
 export interface MeshBuffers {
@@ -9,12 +9,14 @@ export interface MeshBuffers {
 }
 export type MeshWorkerRequest = (
   | { id: number; type: 'mesh'; asset: VoxelAsset }
+  | { id: number; type: 'bind'; asset: VoxelAsset; rig: VoxelRig }
   | { id: number; type: 'parse'; bytes: ArrayBuffer; name: string }) & {limits:ResourceLimits};
 export type MeshWorkerResponse =
-  | { id: number; result: MeshBuffers | VoxelAsset }
+  | { id: number; result: MeshBuffers | VoxelAsset | Record<string, number> }
   | { id: number; error: string };
 type RequestPayload =
   | { type: 'mesh'; asset: VoxelAsset }
+  | { type: 'bind'; asset: VoxelAsset; rig: VoxelRig }
   | { type: 'parse'; bytes: ArrayBuffer; name: string };
 interface GeometryEntry {
   promise: Promise<THREE.BufferGeometry>;
@@ -211,6 +213,10 @@ export class MeshWorkerClient {
     }
   }
 
+  bind(asset: VoxelAsset, rig: VoxelRig) {
+    return this.request<Record<string, number>>({ type: 'bind', asset, rig });
+  }
+
   /** Terminates queued and active jobs. Completed geometry cache remains usable. */
   cancelAll(reason: Error = new DOMException('Voxel processing cancelled', 'AbortError')): void {
     this.queue = [];
@@ -237,5 +243,6 @@ export class MeshWorkerClient {
 const defaultClient = new MeshWorkerClient();
 export const getVoxelGeometryAsync = (asset: VoxelAsset): Promise<THREE.BufferGeometry> => defaultClient.get(asset);
 export const parseBinvoxAsync = (bytes: ArrayBuffer | Uint8Array, name?: string, signal?: AbortSignal): Promise<VoxelAsset> => defaultClient.parseBinvox(bytes, name, signal);
+export const assignVoxelOwnersAsync = (asset: VoxelAsset, rig: VoxelRig) => defaultClient.bind(asset, rig);
 export const releaseVoxelGeometry = (asset: VoxelAsset): void => defaultClient.release(asset);
 export const cancelVoxelProcessing = (): void => defaultClient.cancelAll();

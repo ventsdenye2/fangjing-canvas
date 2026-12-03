@@ -18,6 +18,8 @@ export enum CanvasNodeType {
     Video = "video",
     Audio = "audio",
     Model3d = "model3d",
+    Skeleton = "skeleton",
+    Animation = "animation",
     Group = "group",
     DirectorDesk = "director-desk",
 }
@@ -51,6 +53,12 @@ export type CanvasNodeText = {
 };
 
 export type CanvasNodeMetadata = {
+    rigInfo?: { joints: string[]; parents: number[]; clipIndex?: number; duration?: number };
+    rigSource?: { content?: string; storageKey?: string; resourceId?: string; mimeType?: string };
+    rigMappings?: Record<string, Record<string, string>>;
+    rigInputs?: string[];
+    rigAwaitsSkeleton?: boolean;
+    rigAlignment?: { offset: number[]; angle: number[]; scale: number };
     workflow?: {
         kind: "voxel" | "tripo";
         jobId: string;
@@ -158,6 +166,9 @@ export type CanvasNodeData = {
     metadata?: CanvasNodeMetadata;
 };
 
+export type CanvasMotionConnectionKind = "skeleton" | "animation";
+export type CanvasTargetPort = MultiviewView | CanvasMotionConnectionKind;
+
 export type CanvasConnection = {
     id: string;
     fromNodeId: string;
@@ -166,7 +177,9 @@ export type CanvasConnection = {
      * Set on a connection drawn out of a config node to hand its parameters downstream. Generation also connects a
      * config node to the result it just produced, so the direction alone cannot tell the two apart.
      */
-    kind?: "parameter";
+    kind?: "parameter" | CanvasMotionConnectionKind;
+    /** Visible workflow wire awaiting a source asset or binding confirmation. */
+    plannedBinding?: boolean;
     /**
      * Which of a 3D node's four left-side view sockets this connection lands on (front / left / back / right).
      * Loose images plug into a socket; a group still uses one wire and marks views on its members instead.
@@ -211,8 +224,8 @@ export type CanvasAssistantSession = {
 export type ConnectionHandle = {
     nodeId: string;
     handleType: "source" | "target";
-    /** Set when the drag starts from (or snaps to) one of a 3D node's four view sockets. */
-    view?: MultiviewView;
+    /** Specific input on a 3D node. Generic inputs and outputs omit this field. */
+    port?: CanvasTargetPort;
 };
 
 export type SelectionBox = {

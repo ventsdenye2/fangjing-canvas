@@ -1,9 +1,11 @@
 // Adapted from Voxel Studio (MIT). See LICENSE.
 import { sceneVisibility } from './scene-visibility.mjs';
 import * as THREE from 'three';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { generateMergedFaces } from './voxel-surface.mjs';
-export function buildVoxelGeometry(asset) {
-    const faces = generateMergedFaces(asset);
+import { buildRigClips, buildRigSkeleton } from './rig.mjs';
+
+export function buildVoxelGeometry(asset, faces = generateMergedFaces(asset)) {
     const vertices = faces.length * 4;
     const positions = new Float32Array(vertices * 3);
     const normals = new Float32Array(vertices * 3);
@@ -43,7 +45,29 @@ export function buildVoxelGeometry(asset) {
     geometry.computeBoundingSphere();
     return geometry;
 }
-export function buildProjectScene(project, geometryResolver = buildVoxelGeometry, visibleOnly = false) {
+
+function buildRigGeometries(asset, mergedQuads) {
+    const byOwner = new Map();
+    for (const face of generateMergedFaces(asset, true, mergedQuads)) {
+        if (!byOwner.has(face.owner)) byOwner.set(face.owner, []);
+        byOwner.get(face.owner).push(face);
+    }
+    return [...byOwner].map(([owner, faces]) => {
+        const geometry = buildVoxelGeometry(asset, faces);
+        const count = geometry.getAttribute('position').count;
+        const indices = new Uint16Array(count * 4);
+        const weights = new Float32Array(count * 4);
+        for (let i = 0; i < count * 4; i += 4) {
+            indices[i] = owner;
+            weights[i] = 1;
+        }
+        geometry.setAttribute('skinIndex', new THREE.BufferAttribute(indices, 4));
+        geometry.setAttribute('skinWeight', new THREE.BufferAttribute(weights, 4));
+        return [owner, geometry];
+    });
+}
+
+export function buildProjectScene(project, geometryResolver, visibleOnly = false, animated = false, mergedQuads) {
     const visibility = visibleOnly ? sceneVisibility(project) : null;
     const root = new THREE.Group();
     root.name = project.name;
@@ -57,12 +81,23 @@ export function buildProjectScene(project, geometryResolver = buildVoxelGeometry
             let resources = meshes.get(asset.id);
             if (!resources) {
                 resources = {
-                    geometry: geometryResolver(asset),
+                    ...(animated && asset.rig ? { parts: buildRigGeometries(asset, mergedQuads) }
+                        : { geometry: geometryResolver?.(asset) ?? buildVoxelGeometry(asset, generateMergedFaces(asset, false, mergedQuads)) }),
                     material: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }),
                 };
                 meshes.set(asset.id, resources);
             }
-            object = new THREE.Mesh(resources.geometry, resources.material);
+            if (resources.parts) {
+                object = new THREE.Group();
+                const skeleton = buildRigSkeleton(asset.rig, object);
+                for (const [owner, geometry] of resources.parts) {
+                    const mesh = new THREE.SkinnedMesh(geometry, resources.material);
+                    mesh.name = `${node.name} - ${asset.rig.joints[owner].name}`;
+                    mesh.bind(skeleton, new THREE.Matrix4());
+                    object.add(mesh);
+                }
+                root.animations.push(...buildRigClips(asset.rig, skeleton.bones));
+            } else object = new THREE.Mesh(resources.geometry, resources.material);
         }
         else {
             object = new THREE.Group();
@@ -81,4 +116,15 @@ export function buildProjectScene(project, geometryResolver = buildVoxelGeometry
         parent.add(object);
     }
     return root;
+}
+
+export async function encodeSceneGlb(project, mergedQuads) {
+    const scene = buildProjectScene(project, undefined, true, true, mergedQuads);
+    const exporter = new GLTFExporter();
+    exporter.register(writer => ({ afterParse() {
+        // The default exporter assumes the first joint is the common root. glTF
+        // permits omitting this hint and infers the ancestor from the hierarchy.
+        for (const skin of writer.json.skins ?? []) delete skin.skeleton;
+    } }));
+    return await exporter.parseAsync(scene, { binary: true, onlyVisible: true, animations: scene.animations });
 }

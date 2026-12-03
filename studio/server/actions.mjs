@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { removeSceneEntry, runSceneOperation, updateSceneEntry } from '../scene-operations.mjs';
 
 export const actionTypes = [
-    'project.rename', 'asset.import', 'asset.rename', 'voxel.submit', 'tripo.submit', 'creative.submit', 'job.cancel', 'job.retry',
+    'project.rename', 'asset.import', 'asset.rename', 'asset.motionParts', 'voxel.submit', 'tripo.submit', 'creative.submit', 'job.cancel', 'job.retry',
     'model.paint', 'model.editVersion', 'model.region', 'model.scope', 'model.export', 'scene.create', 'scene.place', 'scene.update', 'scene.remove', 'scene.export',
     'scene.group', 'scene.ungroup', 'scene.duplicate', 'scene.visibility', 'scene.lock',
     'selection.set', 'history.undo', 'history.redo', 'version.save', 'version.restore', 'document.save',
@@ -145,7 +145,7 @@ function editableAsset(model, action) {
 }
 
 function copyAssetForEdit(model, source) {
-    const asset = { ...source, cells: { ...source.cells } };
+    const asset = { ...source, cells: { ...source.cells }, ...(source.owners && {owners:{...source.owners}}) };
     model.project = { ...model.project, assets: model.project.assets.map((item) => item.id === asset.id ? asset : item) };
     return asset;
 }
@@ -175,14 +175,31 @@ function applyPaint(asset, edits, bounds) {
         if (!point.every(Number.isSafeInteger)) fail('Expected integer voxel coordinates');
         if (!includes(bounds, point)) fail('Voxel is outside editing scope');
         const color = voxelColor(edit.color);
-        if (color === null) delete asset.cells[point.join(',')];
+        const key = point.join(',');
+        if (color === null) {
+            delete asset.cells[key];
+            if (asset.owners) delete asset.owners[key];
+        }
         else {
-            asset.cells[point.join(',')] = color;
+            if (asset.owners && asset.owners[key] === undefined) {
+                let owner = edit.joint;
+                if (owner !== undefined && (!Number.isInteger(owner) || owner < 0 || owner >= asset.rig.joints.length)) fail('Invalid voxel joint');
+                for (let axis=0; axis<3 && owner===undefined; axis++) for (const step of [-1,1]) {
+                    const neighbor=point.slice();
+                    neighbor[axis]+=step;
+                    owner=asset.owners[neighbor.join(',')];
+                    if (owner!==undefined) break;
+                }
+                asset.owners[key] = owner ?? asset.rig.joints.findIndex(j=>j.parent<0);
+            }
+            asset.cells[key] = color;
             point.forEach((v, i) => { min[i] = Math.min(min[i], v); max[i] = Math.max(max[i], v); });
         }
     }
     if (min.some(Boolean)) {
-        asset.cells = Object.fromEntries(Object.entries(asset.cells).map(([key, color]) => [key.split(',').map((v, i) => Number(v) - min[i]).join(','), color]));
+        const shift = table => Object.fromEntries(Object.entries(table).map(([key,value]) => [key.split(',').map((v,i)=>Number(v)-min[i]).join(','),value]));
+        asset.cells = shift(asset.cells);
+        if (asset.owners) asset.owners=shift(asset.owners);
         asset.origin = asset.origin.map((v, i) => v + min[i] * asset.voxelSize);
     }
     asset.dimensions = max.map((v, i) => v - min[i] + 1);
@@ -207,7 +224,7 @@ export function paintModel(model, edits, { nodeId, independentParts = false } = 
     for (const { node, asset, edits: changes } of groups.values()) {
         let editable;
         if (independentParts && model.project.nodes.some((other) => other.id !== node.id && other.assetId === asset.id)) {
-            editable = { ...asset, id: randomUUID(), cells: { ...asset.cells } };
+            editable = { ...asset, id: randomUUID(), cells: { ...asset.cells }, ...(asset.owners && {owners:{...asset.owners}}) };
             model.project = { ...model.project, assets: [...model.project.assets, editable], nodes: model.project.nodes.map((part) => part.id === node.id ? { ...part, assetId: editable.id } : part) };
         } else editable = copyAssetForEdit(model, asset);
         const min = applyPaint(editable, changes, bounds);
@@ -235,7 +252,7 @@ function editRegion(project, action) {
         if (!picked.length) fail('Region contains no voxels');
         const id = randomUUID();
         const name = action.name ? required(action.name, 'name') : `${model.name} 区域`;
-        const extractedAsset = { ...asset, name, cells: Object.fromEntries(picked) };
+        const extractedAsset = { ...asset, name, cells: Object.fromEntries(picked), ...(asset.owners && {owners:Object.fromEntries(picked.map(([key])=>[key,asset.owners[key]]))}) };
         const extractedNode = { ...node, name, parentId: undefined, locked: false };
         const modelProject = { ...model.project, id, name, assets: [extractedAsset], nodes: [extractedNode], updatedAt: new Date().toISOString() };
         project.models.push({ id, name, project: modelProject, scope: null, createdAt: modelProject.updatedAt });
@@ -244,7 +261,10 @@ function editRegion(project, action) {
     const editedAsset = copyAssetForEdit(model, asset);
     const color = action.operation === 'delete' ? null : voxelColor(action.color);
     for (const [key] of picked) {
-        if (color === null) delete editedAsset.cells[key];
+        if (color === null) {
+            delete editedAsset.cells[key];
+            if (editedAsset.owners) delete editedAsset.owners[key];
+        }
         else editedAsset.cells[key] = color;
     }
     return editResult(model, picked.length);

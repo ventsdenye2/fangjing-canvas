@@ -1,6 +1,7 @@
 import {setResourceLimits} from './resource-limits';
 import { parseBinvox } from './binvox';
 import { buildVoxelGeometry } from './mesh';
+import { assignVoxelOwners } from './voxel-rig';
 import type { MeshWorkerRequest, MeshWorkerResponse, MeshBuffers } from './worker-mesh';
 
 const scope = globalThis as unknown as {
@@ -13,6 +14,10 @@ scope.onmessage = event => {
     setResourceLimits(request.limits);
     if (request.type === 'parse') {
       scope.postMessage({ id: request.id, result: parseBinvox(request.bytes, request.name) });
+      return;
+    }
+    if (request.type === 'bind') {
+      scope.postMessage({ id: request.id, result: assignVoxelOwners(request.asset, request.rig) });
       return;
     }
     const geometry = buildVoxelGeometry(request.asset);

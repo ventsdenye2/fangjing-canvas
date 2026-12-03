@@ -1,8 +1,8 @@
 // Adapted from Voxel Studio (MIT). See LICENSE.
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
-import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
-import { buildProjectScene } from './mesh.mjs';
+import { encodeSceneGlb } from './mesh.mjs';
 import { assertBudget, getResourceLimits } from './resource-limits.mjs';
+import { validateAssetRig } from './rig.mjs';
 function assert(condition, message) {
     if (!condition)
         throw new Error(message);
@@ -32,6 +32,7 @@ export function validateProject(value, limits = getResourceLimits()) {
             const parts = key.split(',');
             assert(parts.length === 3 && parts.every((n, i) => /^(0|[1-9]\d*)$/.test(n) && Number(n) < a.dimensions[i]) && typeof a.cells[key] === 'string' && /^#[0-9a-f]{6}$/i.test(a.cells[key]), 'Invalid cell');
         }
+        validateAssetRig(a, cellCount);
     }
     const nodes = new Map();
     for (const n of p.nodes) {
@@ -222,5 +223,5 @@ export function decodeProject(bytes, limits = getResourceLimits()) {
 }
 export async function exportSceneGlb(project) {
     validateProject(project);
-    return await new GLTFExporter().parseAsync(buildProjectScene(project, undefined, true), { binary: true, onlyVisible: true });
+    return await encodeSceneGlb(project);
 }

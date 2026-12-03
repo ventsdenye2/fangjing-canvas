@@ -134,6 +134,27 @@ function addWorkflowNode(project, board, node, anchor) {
     return placed;
 }
 
+function inheritMotionEdges(project, board, from, to) {
+    for (const edge of board.edges.filter(e => e.toNodeId === from?.id && ['skeleton', 'animation'].includes(e.kind)))
+        reduceProject(project, { type: 'board.edge.upsert', boardId: board.id, edge: { ...edge, id: motionEdgeId(edge.fromNodeId, to.id, edge.kind), toNodeId: to.id } });
+}
+
+// The canvas uses the same ID when confirming a native binding while the board update is in flight.
+function motionEdgeId(fromNodeId, toNodeId, kind) {
+    return `motion:${kind}:${encodeURIComponent(fromNodeId)}:${encodeURIComponent(toNodeId)}`;
+}
+
+function motionMetadata(from, board) {
+    if (!from) return {};
+    // A planned edge is only a visible workflow placeholder. It must survive
+    // native saves, but must not be recorded as a voxel binding yet.
+    const inputs = board.edges.filter(e => e.toNodeId === from.id && !e.plannedBinding && ['skeleton','animation'].includes(e.kind));
+    return inputs.length || from.metadata?.rigInputs ? {
+        rigInputs:inputs.map(e => e.kind + '/' + e.fromNodeId).sort(),
+        rigMappings:from.metadata?.rigMappings, rigAwaitsSkeleton:from.metadata?.rigAwaitsSkeleton,
+    } : {};
+}
+
 function linkWorkflowNodes(project, board, from, to) {
     if (!from || from.id === to.id || board.edges.some((edge) => edge.fromNodeId === from.id && edge.toNodeId === to.id)) return;
     const edge = { id: randomUUID(), fromNodeId: from.id, toNodeId: to.id };
@@ -176,6 +197,28 @@ async function editModelVersion(project, action) {
     };
     let output = origin;
     if (mode === 'current') {
+        if (action.motion) {
+            const {inputs,mappings,alignment,awaitsSkeleton}=action.motion;
+            if (!Array.isArray(inputs) || inputs.filter(n=>n.kind==='skeleton').length>1 || inputs.some(n=>!['skeleton','animation'].includes(n.kind) || !board.nodes.some(v=>v.id===n.id && v.type===n.kind))) fail('Invalid motion binding inputs');
+            const allPrior = board.edges.filter(e=>e.toNodeId===nodeId && ['skeleton','animation'].includes(e.kind));
+            // Compare and replace confirmed bindings only. Pending workflow
+            // edges belong to the canvas workflow, not to the native binding
+            // session, and must remain untouched.
+            const prior = allPrior.filter(e => !e.plannedBinding);
+            if (action.motion.expectedEdges && JSON.stringify(prior.map(e=>e.kind+'/'+e.fromNodeId).sort())!==JSON.stringify(action.motion.expectedEdges)) fail('目标模型连线已变化，请重新打开绑定预览',409);
+            for (const e of prior) if (!inputs.some(n=>n.id===e.fromNodeId && n.kind===e.kind))
+                reduceProject(project,{type:'board.edge.remove',boardId,edgeId:e.id});
+            for (const n of inputs) if (!prior.some(e=>e.fromNodeId===n.id && e.kind===n.kind)) {
+                // A picker can confirm an edge that was drawn before the
+                // binding dialog opened. Promote that exact edge so IDs used
+                // by the canvas remain stable.
+                const planned = allPrior.find(e=>e.plannedBinding && e.fromNodeId===n.id && e.kind===n.kind);
+                reduceProject(project,{type:'board.edge.upsert',boardId,edge:planned
+                    ? {...planned, plannedBinding:undefined}
+                    : {id:motionEdgeId(n.id,nodeId,n.kind),fromNodeId:n.id,toNodeId:nodeId,kind:n.kind}});
+            }
+            Object.assign(versionMetadata,{rigInputs:inputs.map(n=>n.kind+'/'+n.id).sort(),rigMappings:mappings,rigAlignment:alignment,rigAwaitsSkeleton:awaitsSkeleton});
+        }
         output = { ...origin, ...(name !== source.name && { title: name }), metadata: {
             ...origin.metadata, ...versionMetadata, resourceId: undefined, storageKey: undefined,
             model3dPreview: undefined, model3dPreviewKey: undefined, errorDetails: undefined,
@@ -184,9 +227,10 @@ async function editModelVersion(project, action) {
     } else {
         output = addWorkflowNode(project, board, {
             type: 'model3d', title: name, width: origin.width || 310, height: origin.height || 260,
-            metadata: { ...versionMetadata, generationMode: 'model3d', assetAutoTitle: name },
+            metadata: { ...versionMetadata, ...motionMetadata(origin,board), generationMode: 'model3d', assetAutoTitle: name },
         }, origin);
         linkWorkflowNodes(project, board, origin, output);
+        inheritMotionEdges(project, board, origin, output);
     }
     return { boardId, nodeId: output.id, modelId: version.id, mode, updatedAt: version.project.updatedAt, count };
 }
@@ -229,7 +273,7 @@ function startWorkflow(project, job, previous) {
     const assets = (input.assetIds ?? []).map((id) => project.assets.find((asset) => asset.id === id)).filter(Boolean);
     const sourceAssets = kind === 'voxel' ? assets.filter((asset) => /\.(glb|obj)$/i.test(asset.name)).slice(0, 1) : assets;
     for (const asset of sourceAssets) {
-        const matching = board.nodes.filter((node) => linkedResource(node, asset.id));
+        const matching = board.nodes.filter((node) => node.type !== 'skeleton' && node.type !== 'animation' && linkedResource(node, asset.id));
         const source = matching.length > 1 && desk ? matching.find(({ id }) => id === explicit?.id) : matching[0];
         if (source) {
             if (!sources.some(({ id }) => id === source.id)) sources.push(source);
@@ -253,11 +297,12 @@ function startWorkflow(project, job, previous) {
     const result = addWorkflowNode(project, board, {
         type: 'model3d', title, width: 310, height: 260,
         metadata: {
-            status: 'loading', generationMode: 'model3d', assetAutoTitle: title,
+            status: 'loading', generationMode: 'model3d', assetAutoTitle: title, ...(kind==='voxel' && motionMetadata(explicit,board)),
             workflow: { ...workflow, sourceNodeId: job.sourceNodeId, sourceNodeIds: [...new Set([...sources, ...upstream].map(({ id }) => id))] },
         },
     }, upstream[0]);
     job.resultNodeId = result.id;
+    if (kind === 'voxel') inheritMotionEdges(project, board, explicit, result);
     for (const source of upstream) linkWorkflowNodes(project, board, source, result);
 }
 
@@ -385,9 +430,9 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         const project = state.project;
         const models = project.models.map(({ project: modelProject, ...model }) => {
             const { assets, sources, ...details } = modelProject;
-            return { ...model, project: { ...details, assets: assets.map(({ cells, ...asset }) => {
+            return { ...model, project: { ...details, assets: assets.map(({ cells, owners, rig, ...asset }) => {
                 if (!cellCounts.has(cells)) cellCounts.set(cells, Object.keys(cells).length);
-                return { ...asset, cellCount: cellCounts.get(cells) };
+                return { ...asset, cellCount: cellCounts.get(cells), ...(rig && { jointCount: rig.joints.length, clipCount: rig.clips.length }) };
             }) } };
         });
         return { ...state, project: { ...project, models } };
@@ -680,6 +725,18 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                     return result;
                 });
                 switch (action.type) {
+                    case 'asset.motionParts': return changeProject(draft, project => {
+                        const asset = lookup(project.assets, action.assetId, 'Model asset');
+                        if (!Array.isArray(action.parts)) fail('Expected motion parts');
+                        const existing = asset.metadata?.motionParts || [];
+                        const parts = new Map(existing.map(p => [p.type + '/' + (p.info.clipIndex ?? ''), p]));
+                        for (const p of action.parts) {
+                            if (!p || !['skeleton','animation'].includes(p.type) || typeof p.name !== 'string' || !Array.isArray(p.info?.joints) || !Array.isArray(p.info.parents) || p.info.parents.length !== p.info.joints.length || (p.type === 'animation' && !Number.isInteger(p.info.clipIndex))) fail('Invalid motion part');
+                            parts.set(p.type + '/' + (p.info.clipIndex ?? ''), {name:p.name,type:p.type,info:p.info});
+                        }
+                        asset.metadata = {...asset.metadata, motionParts:[...parts.values()]};
+                        return { assetId: asset.id };
+                    });
                     case 'asset.rename': return changeProject(draft, (project) => renameAsset(project, action));
                     case 'model.editVersion': return changeProject(draft, (project) => editModelVersion(project, action));
                     case 'director.voxel.attach':
@@ -843,6 +900,10 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
                 : (/\.(glb|gltf|obj|fbx|stl|usdz|3mf)$/i.test(asset.name) || mime.startsWith('model/')) ? 'model3d' : 'file';
             return { ...asset, kind, url: asset.url ?? `/api/resources/${asset.resourceId ?? asset.id}` };
         });
+        for (const asset of storage.project.assets) for (const p of Array.isArray(asset.metadata?.motionParts) ? asset.metadata.motionParts : []) {
+            if (!p?.info || !['skeleton','animation'].includes(p.type)) continue;
+            items.push({ id: asset.id + '/' + p.type + '/' + (p.info.clipIndex ?? ''), kind: p.type, name:p.name, mime:/\.fbx$/i.test(asset.name) ? 'model/fbx' : asset.mime, resourceId:asset.id, url:'/api/resources/' + asset.id, metadata:{rigInfo:p.info} });
+        }
         for (const model of storage.project.models) {
             if (!model.instanceId && !model.privateToCanvasNode) items.push({ id: model.id, kind: 'voxel', name: model.name, modelId: model.id, mime: 'model/gltf-binary', url: `/api/models/${model.id}/preview.glb`, createdAt: model.createdAt,
                 ...(model.jobId && { metadata: { jobId: model.jobId, operation: 'voxelize', sourceAssetIds: model.sourceAssetIds } }),
@@ -855,20 +916,42 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
         return { revision: storage.revision, items };
     }
 
+    function queuePreview(run) {
+        const task = previewQueue.then(run);
+        previewQueue = task.then(() => {}, () => {});
+        return task;
+    }
+
+    function previewWorker(workerData, signal) {
+        signal?.throwIfAborted();
+        return new Promise((resolve, reject) => {
+            const worker = new Worker(new URL('./preview-worker.mjs', import.meta.url), {
+                workerData, execArgv: [], transferList: workerData.body ? [workerData.body.buffer] : [],
+            });
+            const abort = () => {
+                reject(signal.reason);
+                void worker.terminate();
+            };
+            signal?.addEventListener('abort', abort, { once: true });
+            worker.once('message', value => {
+                if (value.error) reject(Object.assign(Error(value.error), { status: 400 }));
+                else resolve(value);
+            });
+            worker.once('error', reject);
+            worker.once('exit', code => {
+                signal?.removeEventListener('abort', abort);
+                if (code !== 0) reject(Error('Preview worker exited: ' + code));
+            });
+        });
+    }
+
     function preview(id) {
         const { project } = lookup(storage.project.models, id, 'Model');
         if (!modelPreviews.has(project)) {
-            const task = previewQueue.then(() => {
+            const task = queuePreview(() => {
                 if (providedGeometry) return providedGeometry.exportProject(project, 'glb');
-                return new Promise((resolve, reject) => {
-                    const path = join(modelDirectory, modelFiles.get(project) + '.json');
-                    const worker = new Worker(new URL('./preview-worker.mjs', import.meta.url), { workerData: path, execArgv: [] });
-                    worker.once('message', resolve);
-                    worker.once('error', reject);
-                    worker.once('exit', code => { if (code !== 0) reject(Error('Preview worker exited: ' + code)); });
-                });
+                return previewWorker({ path: join(modelDirectory, modelFiles.get(project) + '.json') });
             });
-            previewQueue = task.then(() => {}, () => {});
             modelPreviews.set(project, task);
             task.catch(() => modelPreviews.delete(project));
         }
@@ -877,6 +960,7 @@ export async function openProjectService({ dataDir, geometry: providedGeometry, 
 
     return {
         events, view, dispatch, library, preview, trackCanvas, summarize,
+        previewDraft: (body, signal) => queuePreview(() => previewWorker({ body }, signal)),
         resource,
         previewRevision: id => modelFiles.get(lookup(storage.project.models, id, 'Model').project),
         model: (id) => lookup(storage.project.models, id, 'Model'),

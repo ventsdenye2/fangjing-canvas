@@ -102,7 +102,7 @@ export async function loadModel(files, main, warn) {
     }
     const scene = obj.parse(text);
     await Promise.all(pending);
-    return scene;
+    return { scene, animations: [] };
   }
 
   const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
@@ -128,5 +128,5 @@ export async function loadModel(files, main, warn) {
     return { name: 'FANGJING_headless_images' };
   });
   const buffer = main.data.buffer.slice(main.data.byteOffset, main.data.byteOffset + main.data.byteLength);
-  return (await loader.parseAsync(buffer, mainDirectory)).scene;
+  return await loader.parseAsync(buffer, mainDirectory);
 }

@@ -8,11 +8,12 @@ import { MODEL3D_LIVE_LIMIT, useCanvasUiStore } from "@/stores/canvas/use-canvas
 import { canvasThemes } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { CONNECTION_HANDLE_HIT_RADIUS, getCanvasTargetPorts, getConnectionEndpoint, nearestTargetPort } from "@/lib/canvas/canvas-node-geometry";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
 import { MULTIVIEW_VIEWS, type MultiviewView } from "@/services/api/model3d-ops";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type Position } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type CanvasTargetPort, type Position } from "@/types/canvas";
 import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
@@ -27,11 +28,12 @@ type CanvasNodeProps = {
     isRelated: boolean;
     isFocusRelated: boolean;
     isConnectionTarget: boolean;
+    connectionPreview?: { side: "source" | "target"; port?: CanvasTargetPort };
     isConnecting: boolean;
     referenceSelectionState?: "target" | "disabled" | "available";
     showPanel: boolean;
     showImageInfo: boolean;
-    mentionReferences?: CanvasResourceReference[];
+    getMentionReferences?: (nodeId: string) => CanvasResourceReference[];
     pluginHost?: CanvasPluginHost;
     registryVersion?: number;
     renderPanel?: (node: CanvasNodeData) => ReactNode;
@@ -43,7 +45,7 @@ type CanvasNodeProps = {
     onSelectCapture?: (event: React.MouseEvent, nodeId: string) => void;
     onHoverStart: (nodeId: string) => void;
     onHoverEnd: (nodeId: string) => void;
-    onConnectStart: (event: React.MouseEvent, nodeId: string, handleType: "source" | "target", view?: MultiviewView) => void;
+    onConnectStart: (event: React.MouseEvent, nodeId: string, handleType: "source" | "target", port?: CanvasTargetPort) => void;
     onAssignMultiviewView?: (nodeId: string, view: MultiviewView) => void;
     onResizeStart: (nodeId: string) => void;
     onResize: (nodeId: string, width: number, height: number, position?: Position) => void;
@@ -99,11 +101,12 @@ export const CanvasNode = React.memo(function CanvasNode({
     isRelated,
     isFocusRelated,
     isConnectionTarget,
+    connectionPreview,
     isConnecting,
     referenceSelectionState,
     showPanel,
     showImageInfo,
-    mentionReferences = [],
+    getMentionReferences,
     pluginHost,
     renderPanel,
     renderNodeContent,
@@ -406,7 +409,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                     // A 3D node is small on the canvas and its orbit controls need room, so a double-click
                     // opens the model in a large viewer, mirroring how an image node opens its preview.
-                    if (data.type === CanvasNodeType.Model3d && (hasModel3dContent || data.metadata?.fangjingModelId)) {
+                    if ((data.type === CanvasNodeType.Model3d && (hasModel3dContent || data.metadata?.fangjingModelId)) || (data.type === CanvasNodeType.Skeleton && data.metadata?.rigInfo)) {
                         event.stopPropagation();
                         onViewModel3d?.(data);
                         return;
@@ -440,7 +443,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         batchExpanded={batchExpanded}
                         renderNodeContent={renderNodeContent}
                         pluginContext={pluginContext}
-                        mentionReferences={mentionReferences}
+                        mentionReferences={isEditingContent ? getMentionReferences?.(data.id) ?? [] : []}
                         onContentChange={onContentChange}
                         onStopEditing={() => setIsEditingContent(false)}
                         onRetry={onRetry}
@@ -473,19 +476,36 @@ export const CanvasNode = React.memo(function CanvasNode({
                 {!referenceSelectionState ? <ResizeHandle corner="bottom-right" onMouseDown={handleResizeMouseDown} /> : null}
             </div>
 
-            {!referenceSelectionState && !isGroup && data.type !== CanvasNodeType.Model3d ? <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
-            {!referenceSelectionState && data.type === CanvasNodeType.Model3d
-                ? MULTIVIEW_VIEWS.map((view) => (
+            {!referenceSelectionState && getCanvasTargetPorts(data).map((port) => {
+                const anchor = getConnectionEndpoint(data, "target", port);
+                return (
                     <ConnectionHandleDot
-                        key={view}
-                        side="left"
-                        view={view}
+                        key={port ?? "target"}
+                        side="target"
+                        top={anchor.y - data.position.y}
+                        scale={scale}
+                        port={port}
                         visible={hovered || isSelected || isConnecting}
-                        onMouseDown={(event) => onConnectStart(event, data.id, "target", view)}
+                        active={connectionPreview?.side === "target" && connectionPreview.port === port}
+                        onMouseDown={(event) => {
+                            // Adjacent screen-sized hit areas can overlap when zoomed out.
+                            const bounds = event.currentTarget.getBoundingClientRect();
+                            const worldY = anchor.y + (event.clientY - bounds.top - bounds.height / 2) / scale;
+                            onConnectStart(event, data.id, "target", nearestTargetPort(data, worldY));
+                        }}
                     />
-                ))
-                : null}
-            {!referenceSelectionState && (definition?.hasSourceHandle ?? true) ? <ConnectionHandleDot side="right" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "source")} /> : null}
+                );
+            })}
+            {!referenceSelectionState && (definition?.hasSourceHandle ?? true) ? (
+                <ConnectionHandleDot
+                    side="source"
+                    top={data.height / 2}
+                    scale={scale}
+                    visible={hovered || isSelected || isConnecting}
+                    active={connectionPreview?.side === "source"}
+                    onMouseDown={(event) => onConnectStart(event, data.id, "source")}
+                />
+            ) : null}
 
             {showPanel && !isGroup && renderPanel ? <div className="absolute left-1/2 top-full z-[70] w-[600px] -translate-x-1/2 pt-4">{renderPanel(data)}</div> : null}
         </div>
@@ -518,9 +538,35 @@ const nodeContentRenderers = {
     [CanvasNodeType.Video]: VideoNodeContent,
     [CanvasNodeType.Audio]: AudioNodeContent,
     [CanvasNodeType.Model3d]: Model3dNodeContent,
+    [CanvasNodeType.Skeleton]: MotionNodeContent,
+    [CanvasNodeType.Animation]: MotionNodeContent,
     [CanvasNodeType.Group]: GroupNodeContent,
     [CanvasNodeType.DirectorDesk]: DirectorDeskNodeContent,
 } satisfies Record<CanvasNodeType, (props: NodeContentRendererProps) => ReactNode>;
+
+function MotionNodeContent({ node, theme, renderNodeContent }: NodeContentRendererProps) {
+    const rigInfo = node.metadata?.rigInfo;
+    const skeleton = node.type === CanvasNodeType.Skeleton;
+    const depths: number[] = [];
+    return (
+        <div className="flex h-full min-h-0 w-full flex-col gap-2 px-4 py-3" style={{ color: theme.node.text }}>
+            <span className="text-xs" style={{ color: theme.node.muted }}>{skeleton ? "骨骼" : "动作"}</span>
+            <strong className="truncate text-sm" title={node.title}>{node.title}</strong>
+            {renderNodeContent?.(node)}
+            {rigInfo && skeleton ? (
+                <div className="min-h-0 overflow-y-auto text-xs thin-scrollbar" data-canvas-no-zoom>
+                    {rigInfo.joints.map((joint, index) => {
+                        const parent = rigInfo.parents[index];
+                        const depth = (depths[parent] ?? -1) + 1;
+                        depths.push(depth);
+                        return <div key={index} className="truncate py-0.5" style={{ paddingLeft: depth * 10 }} title={joint}>{joint}</div>;
+                    })}
+                </div>
+            ) : null}
+            {rigInfo?.duration != null && !skeleton ? <span className="text-xs tabular-nums" style={{ color: theme.node.muted }}>{rigInfo.duration.toFixed(2)} 秒</span> : null}
+        </div>
+    );
+}
 
 function GroupNodeContent({ node, theme, groupChildCount }: NodeContentRendererProps) {
     const { t } = useTranslation();
@@ -1101,26 +1147,36 @@ function GroupedViewBadge({ view, onAssign }: { view?: MultiviewView; onAssign: 
     );
 }
 
-const VIEW_HANDLE_INSET_PERCENT = "36px";
-
-function ConnectionHandleDot({ side, visible, view, onMouseDown }: { side: "left" | "right"; visible: boolean; view?: MultiviewView; onMouseDown: (event: React.MouseEvent) => void }) {
+function ConnectionHandleDot({ side, top, scale, visible, active, port, onMouseDown }: {
+    side: "source" | "target";
+    top: number;
+    scale: number;
+    visible: boolean;
+    active?: boolean;
+    port?: CanvasTargetPort;
+    onMouseDown: (event: React.MouseEvent<HTMLDivElement>) => void;
+}) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
-    const index = view ? MULTIVIEW_VIEWS.indexOf(view) : -1;
-    const top = view ? `calc(${VIEW_HANDLE_INSET_PERCENT} + ${index} * (100% - ${VIEW_HANDLE_INSET_PERCENT} * 2) / 3)` : "50%";
+    const label = port === "skeleton" ? "骨骼" : port === "animation" ? "动作" : port ? t(`canvas.model3dOps.views.${port}`) : undefined;
+    const hitSize = CONNECTION_HANDLE_HIT_RADIUS * 2 / scale;
 
     return (
         <div
-            className={`absolute z-30 flex ${view ? "h-10 w-16 -translate-y-1/2" : "size-12 -translate-y-1/2"} cursor-crosshair items-center ${side === "left" ? "-left-6 justify-start" : "-right-6 justify-end"} transition-opacity duration-150 ${visible ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"}`}
+            className={`pointer-events-none absolute size-0 ${active ? "z-[35]" : "z-30"} ${side === "source" ? "right-0" : "left-0"} transition-opacity duration-150 ${visible ? "opacity-100" : "opacity-0"}`}
             style={{ top }}
-            onMouseDown={onMouseDown}
         >
-            <div className="size-3 shrink-0 rounded-full border-2 transition-all hover:scale-125" style={{ background: theme.node.panel, borderColor: theme.node.muted }} />
-            {view ? (
-                <span className="ml-1 whitespace-nowrap text-[10px] font-medium" style={{ color: theme.node.muted }}>
-                    {t(`canvas.model3dOps.views.${view}`)}
-                </span>
-            ) : null}
+            <div
+                data-canvas-port={port ?? side}
+                className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-crosshair"
+                style={{ width: hitSize, height: hitSize, clipPath: "circle(50%)" }}
+                onMouseDown={onMouseDown}
+                onDoubleClick={(event) => event.stopPropagation()}
+            />
+            <span className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 items-center" style={{ transformOrigin: "center", scale: 1 / scale }}>
+                <span className="size-3 rounded-full border-2" style={{ background: active ? theme.node.activeStroke : theme.node.panel, borderColor: active ? theme.node.activeStroke : theme.node.muted }} />
+                {label ? <span className="absolute left-full ml-1 whitespace-nowrap text-[10px] font-medium" style={{ color: active ? theme.node.activeStroke : theme.node.muted, opacity: active || scale >= 0.5 ? 1 : 0 }}>{label}</span> : null}
+            </span>
         </div>
     );
 }

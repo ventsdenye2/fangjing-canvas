@@ -4,6 +4,7 @@ import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { liveMediaFallback, resolveMediaUrl } from "@/services/file-storage";
 import { MULTIVIEW_VIEWS, type MultiviewView } from "@/services/api/model3d-ops";
 import { imageMetadata, referenceUrl } from "@/lib/canvas/canvas-node-factory";
+import { isMotionConnectionKind } from "@/lib/canvas/canvas-node-geometry";
 import { buildNodeGenerationInputs, flattenGenerationInputs, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import type { CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
@@ -63,6 +64,9 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
         nodes.map(async (node) => {
             const metadata = node.metadata;
             const content = metadata?.content;
+            if (isMotionConnectionKind(node.type) && metadata) {
+                return { ...node, metadata: { ...metadata, content: await restoreRigMedia(metadata) } };
+            }
             if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && metadata?.storageKey) return { ...node, metadata: { ...metadata, content: await resolveMediaUrl(metadata.storageKey, content) } };
             // Tripo's signed URLs expire, so the 3D node reads both the model and its preview back from local storage.
             // Both are cleared when storage cannot produce them, rather than left holding the blob: URL the last
@@ -75,6 +79,7 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
                     metadata: {
                         ...metadata,
                         content: metadata.storageKey ? await resolveMediaUrl(metadata.storageKey, content) : liveMediaFallback(content || ""),
+                        ...(metadata.rigSource ? { rigSource: { ...metadata.rigSource, content: await restoreRigMedia(metadata.rigSource) } } : {}),
                         model3dPreview: preview,
                         ...(preview ? {} : { model3dPreviewKey: undefined }),
                     },
@@ -88,6 +93,11 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
             return { ...node, metadata: { ...metadata, ...imageMetadata(await uploadImage(content)) } };
         }),
     );
+}
+
+function restoreRigMedia(source: NonNullable<CanvasNodeMetadata["rigSource"]>) {
+    const fallback = source.resourceId ? `/api/resources/${encodeURIComponent(source.resourceId)}` : source.content;
+    return resolveMediaUrl(source.storageKey, fallback);
 }
 
 export async function hydrateAssistantImages(sessions: CanvasAssistantSession[]) {
@@ -294,11 +304,10 @@ export function isGenerationCanceled(error: unknown) {
 
 /**
  * The config node a failed generation was orchestrated from, so a retry reuses its prompt and references. Parameter
- * connections are skipped: a config node that only supplies parameters holds no prompt or references of its own, and
- * taking it as the source would retry with an empty context.
+ * and rig connections are skipped. They carry settings and bound media outside the generation workflow.
  */
 export function findRetrySourceNode(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const upstream = (id: string) => connections.filter((connection) => connection.toNodeId === id && connection.kind !== "parameter").map((connection) => connection.fromNodeId);
+    const upstream = (id: string) => connections.filter((connection) => connection.toNodeId === id && connection.kind === undefined).map((connection) => connection.fromNodeId);
     const queue = upstream(nodeId);
     const visited = new Set<string>();
     while (queue.length) {

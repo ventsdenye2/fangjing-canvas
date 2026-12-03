@@ -195,7 +195,7 @@ export function subscribeHostCanvasAssets(listener: (assets: HostCanvasAsset[]) 
   };
 }
 
-export async function importHostModel(payload: HostModelPayload) {
+async function applyHostModel(payload: HostModelPayload, addToScene: boolean) {
   const modelId = normalizeString(payload.modelId);
   const resourceId = normalizeString(payload.resourceId);
   const url = normalizeString(payload.url) || (resourceId ? "/api/resources/" + encodeURIComponent(resourceId) : "");
@@ -207,14 +207,21 @@ export async function importHostModel(payload: HostModelPayload) {
   if (!sourceNodeId) return;
 
   const store = useDirectorStore.getState();
-  store.upsertHostModelAsset({ hostSourceId: sourceNodeId, name, fileName, url, ...(resourceId ? { studioAssetIds: [resourceId] } : {}) });
+  if (!addToScene && !store.project.assets.some(item => item.sourceType === "model" && item.hostSourceId === sourceNodeId)) return;
+  const studioAssetIds = resourceId ? [resourceId] : [];
+  store.upsertHostModelAsset({ hostSourceId: sourceNodeId, name, fileName, url, studioAssetIds });
   if (!modelId || !useVoxelStudio.getState().directorId) return;
   const project = useDirectorStore.getState().project;
   const asset = project.assets.find(item => item.sourceType === "model" && item.hostSourceId === sourceNodeId);
-  const object = project.objects.find(item => item.assetRefId === asset?.id && asset);
-  if (object && object.voxel?.modelId !== modelId) {
-    await attachVoxelModel(modelId, { objectId: object.id, sourceAssetIds: resourceId ? [resourceId] : undefined });
+  if (!asset) return;
+  for (const object of project.objects) {
+    if (object.assetRefId !== asset.id || object.voxel?.modelId === modelId) continue;
+    await attachVoxelModel(modelId, { objectId: object.id, sourceAssetIds: studioAssetIds, select: addToScene });
   }
+}
+
+export function importHostModel(payload: HostModelPayload) {
+  return applyHostModel(payload, true);
 }
 
 // Host messages are applied in order; a session switch reads storage, so later imports wait for it.
@@ -305,9 +312,11 @@ function handleHostMessage(event: MessageEvent) {
   }
 
   if (event.data?.type === "storyai:director-desk-assets") {
-    hostMessageQueue = hostMessageQueue.then(() => {
-      setCanvasAssets(parseCanvasAssets(payload as { assets?: unknown }));
-    });
+    hostMessageQueue = hostMessageQueue.then(async () => {
+      const assets = parseCanvasAssets(payload as { assets?: unknown });
+      setCanvasAssets(assets);
+      for (const asset of assets) if (asset.kind === "model") await applyHostModel(asset, false).catch(notifyVoxelError);
+    }).catch(notifyVoxelError);
   }
 }
 

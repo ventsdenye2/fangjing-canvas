@@ -277,7 +277,7 @@ export default {
             canvas: "画布", assets: "资产", prompts: "提示词库", history: "历史", resize: "调整左侧面板宽度", elements: "画布元素", select: "选择", searchNodes: "搜索节点", focusNode: "定位到节点", preview: "放大预览", noNodes: "画布暂无节点", clearAll: "取消全选", selected: "已选 {{count}}", exporting: "正在导出选中元素…", exportName: "画布元素-{{count}}个", exported: "已导出 {{count}} 个元素", exportFailed: "导出失败，请重试",
             addingAssets: "正在添加资产…", addedAssets: "已添加 {{count}} 个资产", mediaOnly: "仅支持图片或视频文件", addFailed: "添加失败，请重试", searchAssets: "搜索资产", add: "添加", noAssets: "暂无资产", inserted: "插入画布", removeAssetTitle: "移除该资产？", remove: "移除", removeAsset: "移除资产", assetRemoved: "资产已移除",
             searchPrompts: "搜索提示词", noPrompts: "暂无提示词", promptCopied: "已复制提示词", copyFailed: "复制失败", loadFailedRetry: "加载失败，点击重试", noMatchingPrompts: "无匹配提示词", sourceEmpty: "该来源暂无提示词", viewDetails: "查看详情",
-            filter: { image: "图片", video: "视频", text: "文本", audio: "音频", model3d: "3D", config: "配置", group: "分组" },
+            filter: { skeleton: "骨骼", animation: "动画", image: "图片", video: "视频", text: "文本", audio: "音频", model3d: "3D", config: "配置", group: "分组" },
             historyRuns: "生成记录", searchHistory: "搜索提示词、模型或任务 ID", noHistory: "暂无生成记录", copyTaskId: "复制任务 ID", taskIdCopied: "任务 ID 已复制", noTaskId: "该记录没有任务 ID", historyNodeGone: "对应节点已删除", removeHistoryTitle: "删除这条记录？", clearHistory: "清空", clearHistoryTitle: "清空本画布的生成记录？", historyCleared: "生成记录已清空", historyMetaOnly: "只记录任务 ID、提示词和结果路径；节点删除后文件可能被回收，记录仍可用于查任务或重新生成。",
             historyKind: { image: "图片", video: "视频", audio: "音频", model3d: "3D", multiview: "多视图", model3dOp: "3D 操作" },
         },

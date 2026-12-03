@@ -13,6 +13,7 @@ WORKDIR /app/director-desk
 COPY director-desk/package.json director-desk/package-lock.json ./
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --cache-dir=/root/.bun/install/cache
 COPY director-desk ./
+COPY studio/geometry/rig.d.mts studio/geometry/voxel-surface.d.mts studio/geometry/voxel-surface.mjs studio/geometry/resource-limits.mjs /app/studio/geometry/
 RUN bun run build
 
 WORKDIR /app/web

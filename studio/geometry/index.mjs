@@ -57,36 +57,38 @@ function markExterior(grid, [width, height, depth]) {
   return outside;
 }
 
-function colorSolidInterior(grid, dimensions, volume, sample, cells, signal, progress) {
+function colorSolidInterior(grid, dimensions, volume, sample, storeCell, signal, progress) {
   const [width, height, depth] = dimensions;
   const plane = width * height;
   // Only occupied cells need queue storage. A sparse 512 grid can be much larger.
   const queue = new Uint32Array(volume);
-  const colorIds = new Uint32Array(volume);
+  const surfaceIds = new Uint32Array(volume);
   const palette = [];
   const paletteIndex = new Map();
+  const material = {};
   let tail = 0;
   progress?.(0.55, '正在采样模型表面颜色');
   for (let index = 0; index < grid.length; index++) {
     if ((index & 8191) === 0) signal?.throwIfAborted();
     if (grid[index] !== 1) continue;
-    const color = sample(index % width, Math.floor(index / width) % height, Math.floor(index / plane));
-    let id = paletteIndex.get(color);
+    sample(index % width, Math.floor(index / width) % height, Math.floor(index / plane), material);
+    const key = material.owner === undefined ? material.color : `${material.color}:${material.owner}`;
+    let id = paletteIndex.get(key);
     if (id === undefined) {
       id = palette.length;
-      paletteIndex.set(color, id);
-      palette.push(color);
+      paletteIndex.set(key, id);
+      palette.push({ ...material });
     }
     queue[tail] = index;
-    colorIds[tail++] = id;
+    surfaceIds[tail++] = id;
   }
   progress?.(0.73, '正在向封闭内部填充颜色');
-  let colorId;
+  let surfaceId;
   const enqueue = (index) => {
     if (grid[index] !== 0) return;
     grid[index] = 3;
     queue[tail] = index;
-    colorIds[tail++] = colorId;
+    surfaceIds[tail++] = surfaceId;
   };
 
   // A multi-source sweep follows the shortest face-connected route from each sampled surface.
@@ -97,8 +99,8 @@ function colorSolidInterior(grid, dimensions, volume, sample, cells, signal, pro
     const x = index % width;
     const y = Math.floor(index / width) % height;
     const z = Math.floor(index / plane);
-    colorId = colorIds[head];
-    cells[x + ',' + y + ',' + z] = palette[colorId];
+    surfaceId = surfaceIds[head];
+    storeCell(x, y, z, palette[surfaceId]);
     if (x > 0) enqueue(index - 1);
     if (x + 1 < width) enqueue(index + 1);
     if (y > 0) enqueue(index - width);
@@ -109,7 +111,7 @@ function colorSolidInterior(grid, dimensions, volume, sample, cells, signal, pro
   if (tail !== volume) throw Error('实心体素填充不完整');
 }
 
-function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, signal, warn, progress) {
+function voxelAsset({ bvh, rig, sampleSurface }, resolution, mode, name, sourceId, signal, warn, progress) {
   const bounds = bvh.getBoundingBox(new THREE.Box3());
   const extents = bounds.getSize(new THREE.Vector3()).toArray();
   const voxelSize = Math.max(...extents) / resolution;
@@ -120,19 +122,28 @@ function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, sign
   const plane = width * height;
   const grid = mode === 'solid' ? new Uint8Array(plane * depth) : null;
   const cells = {};
+  const owners = rig ? {} : null;
   const box = new THREE.Box3();
   const identity = new THREE.Matrix4();
   const center = new THREE.Vector3();
+  const material = {};
   let occupied = 0;
   let visited = 0;
 
-  function sample(x, y, z) {
+  function sample(x, y, z, result) {
     center.set(origin[0] + (x + 0.5) * voxelSize, origin[1] + (y + 0.5) * voxelSize, origin[2] + (z + 0.5) * voxelSize);
-    return sampleColor(center);
+    sampleSurface(center, result);
+  }
+
+  function storeCell(x, y, z, { color, owner }) {
+    const key = x + ',' + y + ',' + z;
+    cells[key] = color;
+    if (owners) owners[key] = owner;
   }
 
   function colorCell(x, y, z) {
-    cells[x + ',' + y + ',' + z] = sample(x, y, z);
+    sample(x, y, z, material);
+    storeCell(x, y, z, material);
   }
 
   // Test contiguous regions against the BVH before subdividing them.
@@ -168,7 +179,7 @@ function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, sign
   if (grid) {
     const filled = grid.length - markExterior(grid, dimensions);
     if (filled > maxCells) throw Error('实心体素数量超过 5,000,000，请降低分辨率。');
-    if (filled > occupied) colorSolidInterior(grid, dimensions, filled, sample, cells, signal, progress);
+    if (filled > occupied) colorSolidInterior(grid, dimensions, filled, sample, storeCell, signal, progress);
     else {
       warn('没有检测到封闭的内部空间，已保留表面体素。');
       for (let index = 0; index < grid.length; index++) {
@@ -177,7 +188,7 @@ function voxelAsset({ bvh, sampleColor }, resolution, mode, name, sourceId, sign
       }
     }
   }
-  return { id: randomUUID(), name, dimensions, voxelSize, origin, cells, sourceId, resolution };
+  return { id: randomUUID(), name, dimensions, voxelSize, origin, cells, sourceId, resolution, ...(rig && { rig, owners }) };
 }
 
 export async function voxelize({ files, resolution = 64, mode = 'shell', name, signal, progress }) {
@@ -195,11 +206,11 @@ export async function voxelize({ files, resolution = 64, mode = 'shell', name, s
   const warnings = [];
   const warn = warning => { if (!warnings.includes(warning)) warnings.push(warning); };
   signal?.throwIfAborted();
-  const scene = await loadModel(files, main, warn);
+  const model = await loadModel(files, main, warn);
   progress?.(0.18, '已读取模型及材质');
   signal?.throwIfAborted();
   const sourceId = randomUUID();
-  const index = buildTriangleIndex(scene);
+  const index = buildTriangleIndex(model);
   progress?.(0.32, '正在生成体素');
   const asset = voxelAsset(index, resolution, mode, displayName, sourceId, signal, warn, progress);
   progress?.(0.85, '正在打包模型与源文件');
@@ -212,10 +223,9 @@ export async function voxelize({ files, resolution = 64, mode = 'shell', name, s
     id: randomUUID(), name: displayName, assetId: asset.id, kind: 'mesh',
     position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1], visible: true, locked: false, tags: [],
   };
-  return {
-    project: { schemaVersion: 1, id: randomUUID(), name: displayName, assets: [asset], nodes: [node], sources: [source], updatedAt: new Date().toISOString() },
-    warnings,
-  };
+  const project = { schemaVersion: 1, id: randomUUID(), name: displayName, assets: [asset], nodes: [node], sources: [source], updatedAt: new Date().toISOString() };
+  if (asset.rig) validateProject(project);
+  return { project, warnings };
 }
 
 export const readProject = decodeProject;

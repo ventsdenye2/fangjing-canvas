@@ -1,7 +1,7 @@
 import { memo, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { App, Empty, Input, Popconfirm, Select, Spin, Tag } from "antd";
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, Box, Check, ChevronRight, Copy, Crosshair, Download, Eye, FileText, Image as ImageIcon, Layers, ListChecks, Music2, Plus, Search, Settings2, Square, Trash2, Type, Video, Wrench } from "lucide-react";
+import { Bone, Clapperboard, BookOpen, Box, Check, ChevronRight, Copy, Crosshair, Download, Eye, FileText, Image as ImageIcon, Layers, ListChecks, Music2, Plus, Search, Settings2, Square, Trash2, Type, Video, Wrench } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
@@ -40,6 +40,8 @@ type Props = {
 };
 
 const NODE_TYPE_ICON: Record<string, typeof Square> = {
+    [CanvasNodeType.Skeleton]: Bone,
+    [CanvasNodeType.Animation]: Clapperboard,
     [CanvasNodeType.Image]: ImageIcon,
     [CanvasNodeType.Video]: Video,
     [CanvasNodeType.Audio]: Music2,
@@ -141,7 +143,7 @@ function TabButton({ label, active, theme, onClick }: { label: string; active: b
 // Canvas tab: list nodes and center, zoom, and select the clicked node.
 // ---------------------------------------------------------------------------
 
-const NODE_FILTER_VALUES = ["all", CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Text, CanvasNodeType.Audio, CanvasNodeType.Model3d, CanvasNodeType.Config, CanvasNodeType.Group];
+const NODE_FILTER_VALUES = ["all", CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Text, CanvasNodeType.Audio, CanvasNodeType.Model3d, CanvasNodeType.Skeleton, CanvasNodeType.Animation, CanvasNodeType.Config, CanvasNodeType.Group];
 
 function nodePreviewText(node: CanvasNodeData) {
     if (node.type === CanvasNodeType.Text) return node.metadata?.content || node.metadata?.prompt || "";

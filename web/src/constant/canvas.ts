@@ -12,6 +12,8 @@ type CanvasNodeSpec = {
 
 export const NODE_DEFAULT_SIZE = {
     [CanvasNodeType.Image]: { width: 340, height: 240, get title() { return i18n.t("canvas.nodeTypes.image"); } },
+    [CanvasNodeType.Skeleton]: { width: 250, height: 200, title: "骨骼" },
+    [CanvasNodeType.Animation]: { width: 250, height: 120, title: "动画" },
     [CanvasNodeType.Text]: { width: 340, height: 240, get title() { return i18n.t("canvas.nodeTypes.text"); } },
     [CanvasNodeType.Config]: { width: 340, height: 240, get title() { return i18n.t("canvas.nodeTypes.config"); } },
     [CanvasNodeType.Video]: { width: 420, height: 236, get title() { return i18n.t("canvas.nodeTypes.video"); } },
@@ -22,6 +24,8 @@ export const NODE_DEFAULT_SIZE = {
 } satisfies Record<CanvasNodeType, { width: number; height: number; title: string }>;
 
 export const NODE_SPECS = {
+    [CanvasNodeType.Skeleton]: { ...NODE_DEFAULT_SIZE[CanvasNodeType.Skeleton], metadata: {status:"idle"} },
+    [CanvasNodeType.Animation]: { ...NODE_DEFAULT_SIZE[CanvasNodeType.Animation], metadata: {status:"idle"} },
     [CanvasNodeType.Image]: {
         width: 340, height: 240, get title() { return NODE_DEFAULT_SIZE[CanvasNodeType.Image].title; },
         metadata: { content: "", status: "idle" },

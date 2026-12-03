@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Box, Clapperboard, ImageDown, ImageIcon, List, Music2, PaintBucket, Settings2, Video, X } from "lucide-react";
+import { Bone, Box, Clapperboard, ImageDown, ImageIcon, List, Music2, PaintBucket, Settings2, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -17,6 +17,8 @@ export type PendingConnectionCreate = {
 export function ConnectionCreateMenu({
     pending,
     sourceNode,
+    motionTargets,
+    onChooseMotionTarget,
     onCreate,
     onModel3dOp,
     onVoxelize,
@@ -26,7 +28,9 @@ export function ConnectionCreateMenu({
 }: {
     pending: PendingConnectionCreate;
     sourceNode?: CanvasNodeData;
-    onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio | CanvasNodeType.Model3d | CanvasNodeType.DirectorDesk) => void;
+    motionTargets?: CanvasNodeData[];
+    onChooseMotionTarget?: (node: CanvasNodeData) => void;
+    onCreate: (type: CanvasNodeType) => void;
     onModel3dOp?: (op: Model3dOpId) => void;
     onVoxelize?: () => void;
     onExtractTexture?: () => void;
@@ -46,13 +50,20 @@ export function ConnectionCreateMenu({
         >
             <div className="mb-2 flex items-center justify-between px-1">
                 <span className="text-sm font-medium" style={{ color: theme.node.muted }}>
-                    {t("canvas.createMenu.fromNode")}
+                    {motionTargets ? "连接节点" : t("canvas.createMenu.fromNode")}
                 </span>
                 <button type="button" className="grid size-7 place-items-center rounded-lg text-base opacity-55 transition hover:bg-white/10 hover:opacity-100" onClick={onClose} aria-label={t("canvas.createMenu.close")}>
                     ×
                 </button>
             </div>
-            <div className="grid gap-1">
+            {motionTargets ? (
+                <div className="grid gap-1">
+                    {pending.connection.port === "skeleton" ? <ConnectionCreateOption theme={theme} icon={<Bone />} title="新建骨骼节点" onClick={() => onCreate(CanvasNodeType.Skeleton)} />
+                        : pending.connection.port === "animation" ? <ConnectionCreateOption theme={theme} icon={<Clapperboard />} title="新建动画节点" onClick={() => onCreate(CanvasNodeType.Animation)} />
+                        : <ConnectionCreateOption theme={theme} icon={<Box />} title="新建模型节点" onClick={() => onCreate(CanvasNodeType.Model3d)} />}
+                    {motionTargets.map((node) => <ConnectionCreateOption key={node.id} theme={theme} icon={<Box className="size-5" />} title={node.title} onClick={() => onChooseMotionTarget?.(node)} />)}
+                </div>
+            ) : <div className="grid gap-1">
                 {showModel3dOps && sourceNode ? (
                     <>
                         {MODEL3D_MENU_OPS.map((op) => {
@@ -72,7 +83,7 @@ export function ConnectionCreateMenu({
                 <ConnectionCreateOption theme={theme} icon={<Box className="size-5" />} title={t("canvas.createMenu.model3d")} onClick={() => onCreate(CanvasNodeType.Model3d)} />
                 <ConnectionCreateOption theme={theme} icon={<Settings2 className="size-5" />} title={t("canvas.createMenu.config")} description={t("canvas.createMenu.configDescription")} onClick={() => onCreate(CanvasNodeType.Config)} />
                 {pending.connection.handleType === "source" && (sourceNode?.type === CanvasNodeType.Model3d || sourceNode?.type === CanvasNodeType.Image) ? <ConnectionCreateOption theme={theme} icon={<Clapperboard className="size-5" />} title={t("canvas.nodeTypes.directorDesk")} description={t("canvas.directorDesk.connectDescription")} onClick={() => onCreate(CanvasNodeType.DirectorDesk)} /> : null}
-            </div>
+            </div>}
         </div>
     );
 }

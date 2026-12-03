@@ -67,10 +67,10 @@ export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData
     return [];
 }
 
-// A parameter connection carries settings, not material, so it never contributes an input.
+// Generation resource inputs use the ordinary edges, including assigned image views.
 function getContextInputNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
     return connections
-        .filter((connection) => connection.toNodeId === nodeId && connection.kind !== "parameter")
+        .filter((connection) => connection.toNodeId === nodeId && connection.kind === undefined)
         .map((connection) => nodes.find((node) => node.id === connection.fromNodeId))
         .filter((node): node is CanvasNodeData => Boolean(node && isCanvasReferenceNode(node, nodes)));
 }

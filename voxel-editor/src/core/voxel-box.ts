@@ -2,6 +2,7 @@ import {Euler,Vector3,MathUtils} from 'three';
 import type {Project,VoxelAsset,Vec3,SceneNode} from './types';
 import {editVoxels} from './voxel-edit';
 import {isEffectivelyLocked} from './scene-ops';
+import {alignRig} from './voxel-rig';
 export interface VoxelBox {min:Vec3;max:Vec3}
 export interface BoxSelection {nodeId:string;bounds:VoxelBox;tool:'translate'|'scale'}
 export function validBox(box:VoxelBox):boolean{
@@ -32,9 +33,13 @@ export function extractVoxelBox(project:Project,nodeId:string,box:VoxelBox,copy=
  const count=Object.keys(chosen).length;if(!count)throw Error('框内没有体素，请调整选框。');
  const dimensions=max.map((v,i)=>v-min[i]) as Vec3;
  const offset:Vec3=[asset.origin[0]+(min[0]+dimensions[0]/2)*asset.voxelSize,asset.origin[1]+min[1]*asset.voxelSize,asset.origin[2]+(min[2]+dimensions[2]/2)*asset.voxelSize];
- const cells:Record<string,string>={};
- for(const [key,color] of Object.entries(chosen))cells[key.split(',').map((v,i)=>Number(v)-min[i]).join(',')]=color;
- const part:VoxelAsset={id:crypto.randomUUID(),name:node.name+(copy?' · 框选副本':' · 拆分部分'),dimensions,origin:[-dimensions[0]*asset.voxelSize/2,0,-dimensions[2]*asset.voxelSize/2],voxelSize:asset.voxelSize,cells};
+ const cells:Record<string,string>={},owners:Record<string,number>={};
+ for(const [key,color] of Object.entries(chosen)){
+  const moved=key.split(',').map((v,i)=>Number(v)-min[i]).join(',');
+  cells[moved]=color;if(asset.owners)owners[moved]=asset.owners[key];
+ }
+ const part:VoxelAsset={id:crypto.randomUUID(),name:node.name+(copy?' · 框选副本':' · 拆分部分'),dimensions,origin:[-dimensions[0]*asset.voxelSize/2,0,-dimensions[2]*asset.voxelSize/2],voxelSize:asset.voxelSize,cells,
+  ...(asset.rig&&{rig:alignRig(asset.rig,{position:offset.map(v=>-v) as Vec3,rotation:[0,0,0],scale:1}),owners})};
  const displacement=new Vector3(...offset).multiply(new Vector3(...node.scale)).applyEuler(new Euler(...node.rotation.map(MathUtils.degToRad) as Vec3,'XYZ'));
  const created:SceneNode={id:crypto.randomUUID(),name:part.name,assetId:part.id,kind:'mesh',position:node.position.map((v,i)=>v+displacement.getComponent(i)) as Vec3,rotation:[...node.rotation],scale:[...node.scale],visible:node.visible,locked:false,tags:[...node.tags],...(node.parentId?{parentId:node.parentId}:{})};
  // Scene editing isolates the source instance, leaving its prefab and siblings intact.
