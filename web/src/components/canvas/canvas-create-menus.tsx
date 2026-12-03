@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { Bone, Box, Clapperboard, ImageDown, ImageIcon, List, Music2, PaintBucket, Settings2, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -124,6 +124,22 @@ export function NodeCreateMenu({ position, onCreate, onClose }: { position: Posi
     useNodeRegistryVersion();
     const menuRef = useRef<HTMLDivElement>(null);
     const definitions = listNodeDefinitions().filter((def) => def.showInCreateMenu !== false);
+    useLayoutEffect(() => {
+        const menu = menuRef.current;
+        const canvas = menu?.offsetParent;
+        if (!menu || !(canvas instanceof HTMLElement)) return;
+        const place = () => {
+            const inset = 8;
+            menu.style.left = Math.max(inset, Math.min(position.x, canvas.clientWidth - menu.offsetWidth - inset)) + "px";
+            menu.style.top = Math.max(inset, Math.min(position.y, canvas.clientHeight - menu.offsetHeight - inset)) + "px";
+        };
+        place();
+        const observer = new ResizeObserver(place);
+        observer.observe(canvas);
+        observer.observe(menu);
+        return () => observer.disconnect();
+    }, [position.x, position.y]);
+
     // Close automatically when clicking outside the menu.
     useEffect(() => {
         const handlePointerDown = (event: PointerEvent) => {
@@ -135,22 +151,39 @@ export function NodeCreateMenu({ position, onCreate, onClose }: { position: Posi
     return (
         <div
             ref={menuRef}
-            className="absolute z-[120] max-h-[70vh] w-[300px] overflow-y-auto rounded-[18px] border p-3 shadow-2xl backdrop-blur thin-scrollbar"
+            role="dialog"
+            aria-label={t("canvas.createMenu.select")}
+            className="absolute left-0 top-0 z-[120] flex max-h-[calc(100%-1rem)] w-56 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-xl border p-1 shadow-2xl"
             data-canvas-no-zoom
-            style={{ left: position.x, top: position.y, background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
+            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.preventDefault()}
+            onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === "Escape") onClose();
+            }}
         >
-            <div className="mb-2 flex items-center justify-between px-1">
-                <span className="text-sm font-medium" style={{ color: theme.node.muted }}>
+            <div className="flex shrink-0 items-center justify-between px-2 py-1">
+                <span className="text-xs font-medium" style={{ color: theme.node.muted }}>
                     {t("canvas.createMenu.select")}
                 </span>
                 <button type="button" className="grid size-7 place-items-center rounded-lg opacity-55 transition hover:opacity-100" onClick={onClose} aria-label={t("canvas.createMenu.close")}>
                     <X className="size-4" />
                 </button>
             </div>
-            <div className="grid gap-1">
-                {definitions.map((def) => (
-                    <ConnectionCreateOption key={def.type} theme={theme} icon={def.icon} title={def.title} description={def.description} onClick={() => onCreate(def.type)} />
+            <div className="min-h-0 overflow-y-auto overscroll-contain thin-scrollbar">
+                {definitions.map((def, index) => (
+                    <button
+                        key={def.type}
+                        type="button"
+                        autoFocus={index === 0}
+                        title={def.description}
+                        onClick={() => onCreate(def.type)}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-sm hover:bg-black/5 focus-visible:bg-black/5 dark:hover:bg-white/10 dark:focus-visible:bg-white/10"
+                    >
+                        <span className="grid size-5 shrink-0 place-items-center [&>svg]:size-4" style={{ color: theme.node.muted }}>{def.icon}</span>
+                        <span className="truncate">{def.title}</span>
+                    </button>
                 ))}
             </div>
         </div>

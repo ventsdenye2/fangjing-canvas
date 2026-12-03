@@ -13,4 +13,6 @@ interface ImportMetaEnv {
     readonly VITE_ANALYTICS_BAIDU_ID?: string;
     // Optional build-time hosted proxy URL ("/proxy" or an absolute URL)
     readonly VITE_PROXY_URL?: string;
+    // Enables the browser-only entry and service-boundary notice on the static GitHub Pages build.
+    readonly VITE_GITHUB_PAGES?: string;
 }

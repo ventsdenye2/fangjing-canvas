@@ -13,7 +13,15 @@ WORKDIR /app/director-desk
 COPY director-desk/package.json director-desk/package-lock.json ./
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --cache-dir=/root/.bun/install/cache
 COPY director-desk ./
-COPY studio/geometry/rig.d.mts studio/geometry/voxel-surface.d.mts studio/geometry/voxel-surface.mjs studio/geometry/resource-limits.mjs /app/studio/geometry/
+COPY studio/geometry /app/studio/geometry
+RUN bun run build
+
+# 构建体素编辑器并输出到 web/public/voxel-editor。它直接复用仓库内的
+# geometry 运行时模块，必须在同一 root context 下提供 studio/geometry。
+WORKDIR /app/voxel-editor
+COPY voxel-editor/package.json voxel-editor/package-lock.json ./
+RUN --mount=type=cache,target=/root/.bun/install/cache bun install --no-save --ignore-scripts --cache-dir=/root/.bun/install/cache
+COPY voxel-editor ./
 RUN bun run build
 
 WORKDIR /app/web

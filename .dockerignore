@@ -8,6 +8,9 @@ docs/node_modules
 docs/out
 web/.next
 web/node_modules
+director-desk/node_modules
+voxel-editor/node_modules
+studio/geometry/node_modules
 web/out
 *.log
 .env*

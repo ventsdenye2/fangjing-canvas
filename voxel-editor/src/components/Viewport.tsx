@@ -47,18 +47,37 @@ function moveBindingMarker(marker:T.Mesh|undefined,binding:BindingPreview|null|u
 function disposeMaterials(root:T.Object3D){const materials=new Set<T.Material>();root.traverse((o:any)=>{if(o.material)for(const m of Array.isArray(o.material)?o.material:[o.material])materials.add(m);if(o.userData.editorGeometry)o.geometry?.dispose();if(o instanceof T.InstancedMesh)o.dispose();});for(const m of materials)m.dispose();}
 function disposeSource(root:T.Object3D){const geometry=new Set<T.BufferGeometry>(),materials=new Set<T.Material>(),textures=new Set<T.Texture>();root.traverse((o:any)=>{if(o.geometry)geometry.add(o.geometry);if(o.material)for(const m of Array.isArray(o.material)?o.material:[o.material]){materials.add(m);for(const value of Object.values(m))if(value instanceof T.Texture)textures.add(value);}});for(const g of geometry)g.dispose();for(const m of materials)m.dispose();for(const t of textures)t.dispose();}
 function frameContent(s:any,selectedId?:string){if(!s?.content)return;let target=s.content as T.Object3D;if(selectedId)s.content.traverse((object:T.Object3D)=>{if(object.userData.nodeId===selectedId)target=object;});const box=new T.Box3().setFromObject(target);if(box.isEmpty())return;const center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()).length();s.orbit.target.copy(center);s.camera.position.copy(center).add(new T.Vector3(-.75,.65,-1).multiplyScalar(Math.max(size,.5)));s.camera.far=Math.max(2000,size*20);s.camera.near=Math.max(.001,Math.min(.1,size/10000));if(s.camera instanceof T.OrthographicCamera)s.camera.zoom=15/Math.max(size,1);s.camera.updateProjectionMatrix();s.orbit.update();s.dirty=true;}
+function applyViewportTheme(host: HTMLElement, scene: T.Scene, selection: T.Box3Helper, redraw: () => void) {
+ let grid: T.GridHelper;
+ function refresh() {
+  const styles = getComputedStyle(host);
+  const color = (name: string) => styles.getPropertyValue(name).trim();
+  scene.background = new T.Color(color('--viewport-background'));
+  if (grid) { scene.remove(grid); grid.dispose(); }
+  grid = new T.GridHelper(40, 80, color('--viewport-axis'), color('--viewport-grid'));
+  grid.position.y = -.01;
+  scene.add(grid);
+  if (selection.material instanceof T.LineBasicMaterial) selection.material.color.set(color('--accent'));
+  redraw();
+ }
+ refresh();
+ const observer = new MutationObserver(refresh);
+ observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-canvas-theme'] });
+ return () => { observer.disconnect(); grid.dispose(); };
+}
+
 export default function Viewport(props:ViewportProps){
  const host=useRef<HTMLDivElement>(null),latest=useRef(props);latest.current=props;
  const state=useRef<any>(null),[loading,setLoading]=useState(false),[stats,setStats]=useState({fps:0,triangles:0,calls:0}),[renderError,setRenderError]=useState('');
- useEffect(()=>{const el=host.current!;const scene=new T.Scene();scene.background=new T.Color('#191f27');
+ useEffect(()=>{const el=host.current!;const scene=new T.Scene();
  const camera=new T.PerspectiveCamera(42,1,.01,2000);camera.position.set(-11,9,-14);
  const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;el.appendChild(renderer.domElement);
  const orbit=new OrbitControls(camera,renderer.domElement);orbit.target.set(0,1.5,0);orbit.enableDamping=true;orbit.mouseButtons={LEFT:T.MOUSE.ROTATE,MIDDLE:T.MOUSE.DOLLY,RIGHT:null};
  scene.add(new T.HemisphereLight(0xffffff,0x596477,1.8));const sun=new T.DirectionalLight(0xfff1db,2.4);sun.position.set(-8,15,-8);scene.add(sun);
- const grid=new T.GridHelper(40,80,0x586374,0x303a46);grid.position.y=-.01;scene.add(grid);
  const gizmo=new TransformControls(camera,renderer.domElement);gizmo.setSize(.8);scene.add(gizmo.getHelper());
  const pivot=new T.Object3D();scene.add(pivot);let moved:{object:T.Object3D;parent:T.Object3D}[]=[];
- const worker=new MeshWorkerClient();orbit.addEventListener('change',()=>{if(state.current)state.current.dirty=true;});gizmo.addEventListener('change',()=>{if(state.current)state.current.dirty=true;});const boxHelper=new T.Box3Helper(new T.Box3(),new T.Color('#a5e3bb'));boxHelper.visible=false;scene.add(boxHelper);
+ const worker=new MeshWorkerClient();orbit.addEventListener('change',()=>{if(state.current)state.current.dirty=true;});gizmo.addEventListener('change',()=>{if(state.current)state.current.dirty=true;});const boxHelper=new T.Box3Helper(new T.Box3());boxHelper.visible=false;scene.add(boxHelper);
+ const disposeTheme=applyViewportTheme(el,scene,boxHelper,()=>{if(state.current)state.current.dirty=true;});
  gizmo.addEventListener('objectChange',()=>{if(latest.current.tool==='scale'){const values=pivot.scale.toArray();const d=values.reduce((a,b)=>Math.abs(b-1)>Math.abs(a-1)?b:a,1);pivot.scale.setScalar(Math.max(.01,d));}});
  gizmo.addEventListener('dragging-changed',e=>{orbit.enabled=!e.value;const s=state.current;if(e.value){moved=[];const selectedSet=new Set(latest.current.selection);s.content?.traverse((o:T.Object3D)=>{if(!selectedSet.has(o.userData.nodeId))return;let parent=o.parent;let nested=false;while(parent){if(selectedSet.has(parent.userData.nodeId))nested=true;parent=parent.parent;}const n=latest.current.project.nodes.find(n=>n.id===o.userData.nodeId);if(!nested&&!isEffectivelyLocked(latest.current.project,o.userData.nodeId)&&o.parent)moved.push({object:o,parent:o.parent});});for(const item of moved)pivot.attach(item.object);}else{const updates:Partial<SceneNode>[]=[];for(const {object,parent} of moved){parent.attach(object);updates.push({id:object.userData.nodeId,position:object.position.toArray() as Vec3,rotation:[T.MathUtils.radToDeg(object.rotation.x),T.MathUtils.radToDeg(object.rotation.y),T.MathUtils.radToDeg(object.rotation.z)],scale:object.scale.toArray() as Vec3});}pivot.rotation.set(0,0,0);pivot.scale.set(1,1,1);moved=[];latest.current.onTransform(updates);}});
  const canvas=renderer.domElement,ray=new T.Raycaster(),mouse=new T.Vector2();
@@ -136,7 +155,7 @@ export default function Viewport(props:ViewportProps){
  canvas.addEventListener('contextmenu',preventRightAction,true);
  const resize=()=>{const w=el.clientWidth,h=el.clientHeight;renderer.setSize(w,h);const c=state.current?.camera??camera;if(c instanceof T.PerspectiveCamera)c.aspect=w/h;else if(c instanceof T.OrthographicCamera){c.left=-10*w/h;c.right=10*w/h;}c.updateProjectionMatrix();if(state.current)state.current.dirty=true;};
  state.current={scene,renderer,camera,orbit,gizmo,pivot,worker,content:null,assets:[],requested:new Set<VoxelAsset>(),source:false,loading:false,boxHelper,initialized:false,dirty:true,failed:false};const obs=new ResizeObserver(resize);obs.observe(el);resize();let frame=0,last=performance.now(),frames=0;const draw=()=>{frame=requestAnimationFrame(draw);if(document.hidden)return;orbit.update();const s=state.current;if(s.dirty||gizmo.dragging){renderer.render(scene,s.camera);s.dirty=false;frames++;}const now=performance.now();if(now-last>=1000){setStats({fps:Math.round(frames*1000/(now-last)),triangles:renderer.info.render.triangles,calls:renderer.info.render.calls});frames=0;last=now;}};draw();
- return()=>{cancelAnimationFrame(frame);obs.disconnect();canvas.removeEventListener('pointerdown',down,true);canvas.removeEventListener('pointermove',move,true);canvas.removeEventListener('pointerup',markGizmo,true);canvas.removeEventListener('pointerup',click);canvas.removeEventListener('pointercancel',cancelGesture,true);canvas.removeEventListener('lostpointercapture',cancelGesture);canvas.removeEventListener('contextmenu',preventRightAction,true);state.current.boxVisual?.dispose();orbit.dispose();gizmo.dispose();worker.dispose();if(state.current.content){if(state.current.source)disposeSource(state.current.content);else disposeMaterials(state.current.content);}renderer.dispose();canvas.remove();};},[]);
+ return()=>{cancelAnimationFrame(frame);obs.disconnect();disposeTheme();boxHelper.dispose();canvas.removeEventListener('pointerdown',down,true);canvas.removeEventListener('pointermove',move,true);canvas.removeEventListener('pointerup',markGizmo,true);canvas.removeEventListener('pointerup',click);canvas.removeEventListener('pointercancel',cancelGesture,true);canvas.removeEventListener('lostpointercapture',cancelGesture);canvas.removeEventListener('contextmenu',preventRightAction,true);state.current.boxVisual?.dispose();orbit.dispose();gizmo.dispose();worker.dispose();if(state.current.content){if(state.current.source)disposeSource(state.current.content);else disposeMaterials(state.current.content);}renderer.dispose();canvas.remove();};},[]);
  useEffect(()=>{const s=state.current;if(!s)return;let alive=true;s.loading=true;s.failed=false;setRenderError('');setLoading(true);const selectedNode=props.project.nodes.find(n=>n.id===props.selection[0]);const selectedAsset=props.project.assets.find(a=>a.id===editingAssetId(selectedNode,props.mode));const visibleIds=visibleAssetIds(props.project);const assets=props.source?[]:props.mode==='voxel'?(selectedAsset?[selectedAsset]:[]):props.project.assets.filter(a=>visibleIds.has(a.id));
  const binding=!props.source&&props.binding?.asset===selectedAsset?props.binding:null;
  const tinted=binding?.tinted;

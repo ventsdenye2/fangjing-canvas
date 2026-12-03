@@ -6,6 +6,7 @@ let hostCheck: Promise<boolean> | undefined;
 export function useFangjingHost() {
     const [local, setLocal] = useState(false);
     useEffect(() => {
+        if (import.meta.env.VITE_GITHUB_PAGES === "true") return;
         let active = true;
         hostCheck ??= fjRequest<{ service: string }>("/api/health")
             .then(({ service }) => service === "fangjing-canvas")

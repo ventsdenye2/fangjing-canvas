@@ -29,12 +29,14 @@ function loopbackStudioApi(): Plugin {
 // The frontend can discover and list them when enabled; development reads the directory live, while builds emit a static registry.
 function localPluginsManifest(): Plugin {
     const pluginsDir = resolve(webDir, "public/plugins");
+    const base = process.env.VITE_BASE || "/";
+    const publicBase = base.endsWith("/") ? base : `${base}/`;
     const listLocalPlugins = () => {
         try {
             return readdirSync(pluginsDir)
                 .filter((file) => file.endsWith(".js"))
                 .sort()
-                .map((file) => `/plugins/${file}`);
+                .map((file) => `${publicBase}plugins/${file}`);
         } catch {
             return [];
         }

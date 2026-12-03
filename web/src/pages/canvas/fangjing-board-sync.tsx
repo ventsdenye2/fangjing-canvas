@@ -35,6 +35,10 @@ export function FangjingCanvasProject() {
     const [checked, setChecked] = useState("");
     useEffect(() => {
         if (!hydrated || local) return;
+        if (import.meta.env.VITE_GITHUB_PAGES === "true") {
+            setChecked(id);
+            return;
+        }
         let active = true;
         void fjRequest<FjState>("/api/state?summary=1")
             .then((state) => {
@@ -149,6 +153,7 @@ export function useFangjingBoardSync(projectId: string, projectLoaded: boolean, 
     const applyRef = useRef(apply);
     applyRef.current = apply;
     useEffect(() => {
+        if (import.meta.env.VITE_GITHUB_PAGES === "true") return;
         if (!projectLoaded || !projectId) return;
         let lastRevision = -1;
         let acknowledged: Graph | undefined;

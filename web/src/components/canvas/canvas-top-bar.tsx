@@ -65,6 +65,7 @@ export function CanvasTopBar({
     const colorTheme = useThemeStore((state) => state.theme);
     const { t } = useTranslation();
     const theme = canvasThemes[colorTheme];
+    const staticPages = import.meta.env.VITE_GITHUB_PAGES === "true";
     const titleRef = useRef<HTMLDivElement>(null);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
     const sidePanelOpen = useCanvasSidePanelStore((state) => state.panelOpen);
@@ -110,6 +111,12 @@ export function CanvasTopBar({
                                 { type: "divider" },
                                 { key: "undo", disabled: !canUndo, icon: <Undo2 className="size-4" />, label: <MenuLabel text={t("canvas.undo")} shortcut="⌘ Z" />, onClick: onUndo },
                                 { key: "redo", disabled: !canRedo, icon: <Redo2 className="size-4" />, label: <MenuLabel text={t("canvas.redo")} shortcut="⌘ ⇧ Z / ⌘ Y" />, onClick: onRedo },
+                                ...(staticPages ? [
+                                    { type: "divider" as const },
+                                    { key: "pages-mode", disabled: true, label: "静态模式：项目仅保存在当前浏览器" },
+                                    { key: "pages-download", icon: <Download className="size-4" />, label: "下载本机 Dashboard", onClick: () => window.open("https://github.com/ventsdenye2/fangjing-canvas/releases/latest", "_blank", "noopener,noreferrer") },
+                                    { key: "pages-install", icon: <BookOpen className="size-4" />, label: "查看安装说明", onClick: () => window.open("https://github.com/ventsdenye2/fangjing-canvas/blob/main/INSTALL_AGENT.md", "_blank", "noopener,noreferrer") },
+                                ] : []),
                             ],
                         }}
                     >
@@ -144,7 +151,7 @@ export function CanvasTopBar({
                         )}
                     </div>
                     {!onTripoSettings && <CompactAgentStatus status={compactAgentStatus} onClick={onToggleAgent} />}
-                    {syncProblem && <span role="status" className="max-w-48 truncate text-xs opacity-70" title={syncProblem}>{syncProblem}</span>}
+                    {staticPages ? <span role="status" className="text-xs opacity-70" title="本页为浏览器本地画布；Tripo、服务端素材和 MCP 功能需要本机 Dashboard。">浏览器本地模式</span> : syncProblem && <span role="status" className="max-w-48 truncate text-xs opacity-70" title={syncProblem}>{syncProblem}</span>}
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1.5">

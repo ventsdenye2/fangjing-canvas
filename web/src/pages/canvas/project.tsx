@@ -3737,11 +3737,14 @@ function InfiniteCanvasPage() {
         setTitleEditing(false);
     }, [projectId, renameProject, titleDraft]);
 
-    const preventCanvasContextMenu = useCallback((event: ReactMouseEvent) => {
-        if ((event.target as HTMLElement).closest("[data-node-id]")) return;
+    const openNodeCreateMenu = useCallback((event: ReactMouseEvent) => {
+        if (event.target instanceof Element && event.target.closest("[data-node-id],[data-connection-id],[data-canvas-no-zoom],[data-connection-create-menu]")) return;
         event.preventDefault();
+        if (referencePickerNodeId) return;
+        cancelPendingConnectionCreate();
         setContextMenu(null);
-    }, []);
+        setNodeCreatePosition(screenToCanvas(event.clientX, event.clientY));
+    }, [cancelPendingConnectionCreate, referencePickerNodeId, screenToCanvas]);
 
     const setCanvasNodes = setNodes;
     const handleGenerateNode = useCallback(
@@ -4951,12 +4954,8 @@ function InfiniteCanvasPage() {
                         if (!referencePickerNodeId) handleCanvasMouseDown(event);
                     }}
                     onCanvasDeselect={referencePickerNodeId ? undefined : deselectCanvas}
-                    onCanvasDoubleClick={(event) => {
-                        if (referencePickerNodeId) return;
-                        setContextMenu(null);
-                        setNodeCreatePosition(screenToCanvas(event.clientX, event.clientY));
-                    }}
-                    onContextMenu={preventCanvasContextMenu}
+                    onCanvasDoubleClick={openNodeCreateMenu}
+                    onContextMenu={openNodeCreateMenu}
                     onDrop={handleDrop}
                 >
                     {snapGuides.length ? (
@@ -5096,17 +5095,18 @@ function InfiniteCanvasPage() {
                             onClose={cancelPendingConnectionCreate}
                         />
                     ) : null}
-                    {nodeCreatePosition ? (
-                        <NodeCreateMenu
-                            position={nodeCreatePosition}
-                            onCreate={(type) => {
-                                createNode(type, nodeCreatePosition);
-                                setNodeCreatePosition(null);
-                            }}
-                            onClose={() => setNodeCreatePosition(null)}
-                        />
-                    ) : null}
                 </InfiniteCanvas>
+
+                {nodeCreatePosition && (
+                    <NodeCreateMenu
+                        position={{ x: viewport.x + nodeCreatePosition.x * viewport.k, y: viewport.y + nodeCreatePosition.y * viewport.k }}
+                        onCreate={(type) => {
+                            createNode(type, nodeCreatePosition);
+                            setNodeCreatePosition(null);
+                        }}
+                        onClose={() => setNodeCreatePosition(null)}
+                    />
+                )}
 
                 <CanvasNodeHoverToolbar
                     node={isNodeDragging || isNodeResizing || expandedBatchNodeIds.has(toolbarNode?.id || "") ? null : toolbarNode}

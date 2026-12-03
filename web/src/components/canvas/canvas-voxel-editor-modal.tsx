@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Alert, Button, Modal, Spin } from "antd";
 import { fjRequest } from "@/services/api/fangjing";
+import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasNodeData } from "@/types/canvas";
 
 import type { Rig } from "@/lib/canvas/rig-motion";
@@ -19,6 +20,7 @@ export function CanvasVoxelEditorModal({ node, ...props }: EditorProps) {
 }
 
 function EditorDialog({ boardId, node, modelId, onClose, onSaved, bindingRig, onDraft }: Omit<EditorProps, "node"> & { node: CanvasNodeData; modelId: string }) {
+    const theme = useThemeStore((state) => state.theme);
     const frame = useRef<HTMLIFrameElement>(null);
     const sessionId = useRef(crypto.randomUUID());
     const pending = useRef<{ requestId: string; mode: Mode } | null>(null);
@@ -28,6 +30,11 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved, bindingRig, on
     const [busy, setBusy] = useState<"snapshot" | "write" | null>(null);
     const [editorBusy, setEditorBusy] = useState(false);
     const [error, setError] = useState("");
+
+    useLayoutEffect(() => {
+        const root = frame.current?.contentDocument?.documentElement;
+        if (root && root.dataset.canvasTheme !== theme) root.dataset.canvasTheme = theme;
+    }, [theme, ready]);
 
     useEffect(() => {
         const origin = window.location.origin;
@@ -114,7 +121,7 @@ function EditorDialog({ boardId, node, modelId, onClose, onSaved, bindingRig, on
         {error && <Alert className="mb-2" type="error" message={error} />}
         <div className="relative h-[75vh] overflow-hidden rounded-lg border border-current/15">
             {!ready && !error && <div className="absolute inset-0 grid place-items-center" role="status"><Spin description="正在载入体素编辑器…" /></div>}
-            <iframe ref={frame} src={editorPath} title="体素编辑器" className={`h-full w-full border-0 ${ready ? "" : "invisible"}`} />
+            <iframe ref={frame} src={editorPath} title="体素编辑器" data-canvas-theme={theme} style={{ colorScheme: theme }} className={`h-full w-full border-0 ${ready ? "" : "invisible"}`} />
         </div>
     </Modal>;
 }

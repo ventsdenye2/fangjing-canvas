@@ -31,6 +31,10 @@ export function FangjingCanvasEntry({ legacy = false }: { legacy?: boolean }) {
     useEffect(() => {
         let active = true;
         void (async () => {
+            if (import.meta.env.VITE_GITHUB_PAGES === "true") {
+                setDestination(legacy ? "/canvas" : "/canvas?mode=recent");
+                return;
+            }
             const health = await fjRequest<{ service: string }>("/api/health").catch(() => null);
             if (!active) return;
             if (health?.service !== "fangjing-canvas") {

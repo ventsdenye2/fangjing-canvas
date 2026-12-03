@@ -22,6 +22,20 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build voxel editor
+        working-directory: voxel-editor
+        run: npm ci && npm run build
+
+      - name: Build director desk
+        working-directory: director-desk
+        env:
+          VITE_BASE: /${{ github.event.repository.name }}/director-desk/
+        run: npm ci && npm run build
+
       - name: Install dependencies
         working-directory: web
         run: bun install
@@ -30,6 +44,7 @@ jobs:
         working-directory: web
         env:
           VITE_BASE: /${{ github.event.repository.name }}/
+          VITE_GITHUB_PAGES: "true"
         run: bun run build
 
       - name: Add SPA fallback
